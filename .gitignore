@@ -1,0 +1,13 @@
+# 编译产物（由 build.bat 生成，不入库）
+bin/
+
+# 分发打包目录（exe / zip / 文档副本）
+分发/
+
+# Office 临时文件
+~$*
+
+# 系统文件
+Thumbs.db
+desktop.ini
+.DS_Store
