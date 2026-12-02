@@ -1032,6 +1032,28 @@ static void CoverDraw(Gdiplus::Graphics& g, Gdiplus::Image* img, const Gdiplus::
     g.DrawImage(img, Gdiplus::RectF(dx, dy, dw, dh));
 }
 
+// 上/下箭头：矢量绘制，避免不同系统的图标字体把同一码位映射成别的字形
+static void DrawArrowIcon(Gdiplus::Graphics& g, const RECT& rc, bool up,
+                          const Gdiplus::Color& c) {
+    float cx = ((float)rc.left + (float)rc.right) / 2.0f;
+    float top = (float)rc.top + (float)S(2);
+    float bot = (float)rc.bottom - (float)S(2);
+    float headW = (float)S(5);
+    float headH = (float)S(6);
+    Gdiplus::Pen pen(c, (Gdiplus::REAL)S(2));
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    if (up) {
+        g.DrawLine(&pen, cx, bot, cx, top);
+        g.DrawLine(&pen, cx - headW, top + headH, cx, top);
+        g.DrawLine(&pen, cx + headW, top + headH, cx, top);
+    } else {
+        g.DrawLine(&pen, cx, top, cx, bot);
+        g.DrawLine(&pen, cx - headW, bot - headH, cx, bot);
+        g.DrawLine(&pen, cx + headW, bot - headH, cx, bot);
+    }
+}
+
 // 卡片：轻微投影 + 半透明白底（背景可以透出一点，形成磨砂感）
 static void DrawCard(Gdiplus::Graphics& g, const RECT& rc) {
     for (int i = 3; i >= 1; --i) {
@@ -1400,7 +1422,10 @@ static void DrawButtonGdi(const DRAWITEMSTRUCT* dis) {
         ir.right  = (LONG)floorf(x + iconBox);
         ir.top    = (LONG)floorf(cy - iconBox / 2.0f);
         ir.bottom = (LONG)floorf(cy + iconBox / 2.0f);
-        DrawGlyphAt(g, iconCh, ir, g_fIconBig, fg);
+        if (id == IDC_BTN_SEND || id == IDC_BTN_RECV)
+            DrawArrowIcon(g, ir, id == IDC_BTN_SEND, fg);
+        else
+            DrawGlyphAt(g, iconCh, ir, g_fIconBig, fg);
         x += iconBox + gap;
     }
     if (!label.empty()) {
@@ -2001,12 +2026,16 @@ static void UpdateProgressUi() {
         eta = eb;
     }
 
+    // 注意：宽字符 printf 里必须用 %ls 传 wchar_t*，用 %s 在 MinGW 的 ISO 语义下会当成
+    // char* 解析，输出乱码（这个 bug 之前表现为“6 / 2 · 8/s iR”）
+    std::wstring sDone = u8_to_w(human_size(bdone));
+    std::wstring sTotal = u8_to_w(human_size(btot));
+    std::wstring sSpeed = u8_to_w(human_size((u64)sp));
+
     wchar_t buf[512];
-    swprintf(buf, 512, L"第 %d/%d 个 · 整体 %d%% · %s / %s · %s/s%s%s",
+    swprintf(buf, 512, L"第 %d/%d 个 · 整体 %d%% · %ls / %ls · %ls/s%ls%ls",
              idx, cnt > 0 ? cnt : 1, pct,
-             u8_to_w(human_size(bdone)).c_str(),
-             u8_to_w(human_size(btot)).c_str(),
-             u8_to_w(human_size((u64)sp)).c_str(),
+             sDone.c_str(), sTotal.c_str(), sSpeed.c_str(),
              eta.empty() ? L"" : L" · ",
              eta.empty() ? L"" : eta.c_str());
     g_statusText = buf;
