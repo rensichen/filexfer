@@ -2,6 +2,9 @@
 
 在 **Tailscale / 局域网 / 原生 IPv6** 环境下和朋友互传几十 GB 的游戏、视频。
 
+> **直接下载（免编译）**：<https://github.com/rensichen/filexfer/releases/latest>
+> 里面有三个包：`filexfer-gui.exe`（图形界面）/ `filexfer.exe`（命令行）/ `filexfer-v1.1-bundle.zip`（打包好直接转发的）
+
 两个程序，一份源码：
 
 | 程序 | 给谁用 | 形态 |
