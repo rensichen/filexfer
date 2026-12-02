@@ -9,6 +9,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <iphlpapi.h>
 
 #include <cstdio>
 #include <cstdint>
@@ -354,58 +355,141 @@ inline bool fetch_hash(Conn& c, const std::string& rel, std::string& hex) {
     return true;
 }
 
-// ---------------- 枚举本机 IPv4 ----------------
-inline std::vector<std::string> local_ipv4s() {
-    std::vector<std::string> out;
-    char host[256] = {0};
-    if (gethostname(host, sizeof(host)) != 0) return out;
-    addrinfo hints; memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    addrinfo* res = nullptr;
-    if (getaddrinfo(host, nullptr, &hints, &res) != 0) return out;
-    for (addrinfo* p = res; p; p = p->ai_next) {
-        char buf[INET_ADDRSTRLEN] = {0};
-        sockaddr_in* sa = (sockaddr_in*)p->ai_addr;
-        if (inet_ntop(AF_INET, &sa->sin_addr, buf, sizeof(buf))) {
-            std::string ip(buf);
-            if (ip != "0.0.0.0" && std::find(out.begin(), out.end(), ip) == out.end())
-                out.push_back(ip);
-        }
-    }
-    freeaddrinfo(res);
-    return out;
+// ---------------- 枚举本机地址（局域网 / Tailscale / IPv6）----------------
+// 旧的 gethostname+getaddrinfo 方案在装了 VMware / VirtualBox / Hyper-V /
+// WSL / Clash 这类虚拟网卡时经常返回错误地址，这里改用
+// GetAdaptersAddresses 按网卡枚举，再按用途分类。
+enum AddrKind {
+    AK_NONE      = 0,
+    AK_TAILSCALE = 1,   // 100.64.0.0/10（Tailscale 等内网穿透）
+    AK_LAN4      = 2,   // 私有 IPv4：10/8、172.16/12、192.168/16
+    AK_IPV6      = 3,   // 公网 IPv6：2000::/3
+    AK_PUBLIC4   = 4    // 其它 IPv4
+};
+
+struct NetAddr {
+    std::string ip;
+    int         kind;
+    std::string ifdesc;   // 网卡描述，便于排查
+};
+
+inline bool parse_ipv4_u32(const std::string& s, unsigned& out) {
+    in_addr a;
+    if (inet_pton(AF_INET, s.c_str(), &a) != 1) return false;
+    out = ntohl(a.s_addr);
+    return true;
 }
 
-// Tailscale 的地址段 100.64.0.0/10
+// Tailscale / CGNAT 地址段 100.64.0.0/10
 inline bool is_tailscale_ip(const std::string& ip) {
-    unsigned a = 0, b = 0;
-    if (sscanf(ip.c_str(), "%u.%u.", &a, &b) != 2) return false;
+    unsigned v = 0;
+    if (!parse_ipv4_u32(ip, v)) return false;
+    unsigned a = (v >> 24) & 0xFF, b = (v >> 16) & 0xFF;
     return a == 100 && b >= 64 && b <= 127;
 }
 
-// 找一个可用的公网 IPv6 地址（跳过回环、链路本地、Tailscale ULA）
-inline std::string find_global_ipv6() {
-    char host[256] = { 0 };
-    if (gethostname(host, sizeof(host)) != 0) return "";
-    addrinfo hints; memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET6;
-    hints.ai_socktype = SOCK_STREAM;
-    addrinfo* res = nullptr;
-    if (getaddrinfo(host, nullptr, &hints, &res) != 0) return "";
-    std::string out;
-    for (addrinfo* p = res; p; p = p->ai_next) {
-        sockaddr_in6* sa = (sockaddr_in6*)p->ai_addr;
-        const unsigned char* b = (const unsigned char*)&sa->sin6_addr;
-        if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) continue;   // fe80::/10
-        if (b[0] == 0xfd && b[1] == 0x7a) continue;            // fd7a: (Tailscale)
-        char buf[INET6_ADDRSTRLEN] = { 0 };
-        if (!inet_ntop(AF_INET6, &sa->sin6_addr, buf, sizeof(buf))) continue;
-        out = buf;
-        break;
+inline bool is_private_ipv4(unsigned v) {
+    unsigned a = (v >> 24) & 0xFF, b = (v >> 16) & 0xFF;
+    if (a == 10) return true;
+    if (a == 172 && b >= 16 && b <= 31) return true;
+    if (a == 192 && b == 168) return true;
+    return false;
+}
+
+// 虚拟 / 隧道网卡：这些网卡上的地址对方通常连不上，直接排除
+inline bool is_virtual_adapter(const std::string& desc) {
+    static const char* kws[] = {
+        "vmware", "virtualbox", "hyper-v", "vethernet", "wsl", "loopback",
+        "npcap", "tap-windows", "bluetooth", "zerotier", "wireguard",
+        "openvpn", "pdanet", "virtual wifi", "wi-fi direct", "kernel debug",
+        "docker", "clash", "mihomo", "v2ray"
+    };
+    std::string d = desc;
+    for (auto& c : d) c = (char)tolower((unsigned char)c);
+    for (auto kw : kws) if (d.find(kw) != std::string::npos) return true;
+    return false;
+}
+
+inline bool has_addr(const std::vector<NetAddr>& v, const std::string& ip) {
+    for (const auto& a : v) if (a.ip == ip) return true;
+    return false;
+}
+
+// 枚举本机可用地址，按 AK_TAILSCALE → AK_LAN4 → AK_IPV6 → AK_PUBLIC4 排序
+inline std::vector<NetAddr> local_addresses() {
+    std::vector<NetAddr> out;
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG sz = 16 * 1024;
+    std::vector<char> buf(sz);
+    ULONG rc = GetAdaptersAddresses(AF_UNSPEC, flags, nullptr,
+                                    (IP_ADAPTER_ADDRESSES*)buf.data(), &sz);
+    if (rc == ERROR_BUFFER_OVERFLOW) {
+        buf.resize(sz);
+        rc = GetAdaptersAddresses(AF_UNSPEC, flags, nullptr,
+                                  (IP_ADAPTER_ADDRESSES*)buf.data(), &sz);
     }
-    freeaddrinfo(res);
+    if (rc != NO_ERROR) return out;
+
+    for (IP_ADAPTER_ADDRESSES* a = (IP_ADAPTER_ADDRESSES*)buf.data(); a; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp) continue;
+        if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        std::string desc = a->Description ? w_to_u8(a->Description) : std::string();
+        bool virt = is_virtual_adapter(desc);
+
+        for (IP_ADAPTER_UNICAST_ADDRESS* u = a->FirstUnicastAddress; u; u = u->Next) {
+            sockaddr* sa = u->Address.lpSockaddr;
+            if (!sa) continue;
+            char ipbuf[INET6_ADDRSTRLEN] = {0};
+
+            if (sa->sa_family == AF_INET) {
+                sockaddr_in* s4 = (sockaddr_in*)sa;
+                if (!inet_ntop(AF_INET, &s4->sin_addr, ipbuf, sizeof(ipbuf))) continue;
+                std::string ip(ipbuf);
+                unsigned v = 0;
+                if (!parse_ipv4_u32(ip, v)) continue;
+                unsigned a1 = (v >> 24) & 0xFF, b1 = (v >> 16) & 0xFF;
+                if (a1 == 127 || v == 0) continue;             // 回环 / 无效
+                if (a1 == 169 && b1 == 254) continue;          // 链路本地
+                NetAddr na; na.ip = ip; na.ifdesc = desc;
+                if (is_tailscale_ip(ip)) {
+                    na.kind = AK_TAILSCALE;                    // Tailscale 网卡也要保留
+                } else if (virt) {
+                    continue;                                  // 虚拟网卡的地址不可用
+                } else if (is_private_ipv4(v)) {
+                    na.kind = AK_LAN4;
+                } else {
+                    na.kind = AK_PUBLIC4;
+                }
+                if (!has_addr(out, ip)) out.push_back(na);
+
+            } else if (sa->sa_family == AF_INET6) {
+                sockaddr_in6* s6 = (sockaddr_in6*)sa;
+                if (IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr)) continue;
+                if (IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr)) continue;
+                if (s6->sin6_scope_id != 0) continue;
+                if (virt) continue;
+                if (!inet_ntop(AF_INET6, &s6->sin6_addr, ipbuf, sizeof(ipbuf))) continue;
+                const unsigned char* p6 = (const unsigned char*)&s6->sin6_addr;
+                if ((p6[0] & 0xE0) != 0x20) continue;          // 只留 2000::/3 全球单播
+                NetAddr na; na.ip = ipbuf; na.kind = AK_IPV6; na.ifdesc = desc;
+                if (!has_addr(out, ipbuf)) out.push_back(na);
+            }
+        }
+    }
+    std::stable_sort(out.begin(), out.end(),
+                     [](const NetAddr& x, const NetAddr& y) { return x.kind < y.kind; });
     return out;
+}
+
+inline std::vector<std::string> local_ipv4s() {
+    std::vector<std::string> out;
+    for (const auto& a : local_addresses()) if (a.kind != AK_IPV6) out.push_back(a.ip);
+    return out;
+}
+
+inline std::string find_global_ipv6() {
+    for (const auto& a : local_addresses()) if (a.kind == AK_IPV6) return a.ip;
+    return "";
 }
 
 // ============================================================
@@ -478,4 +562,73 @@ inline const ShareFile* find_share_file(const std::vector<ShareFile>& idx,
                                         const std::string& rel) {
     for (const auto& f : idx) if (f.rel == rel) return &f;
     return nullptr;
+}
+
+// ============================================================
+//  轻量配置：优先 %APPDATA%\filexfer\config.ini，
+//  不可写时退回 exe 同目录（便携模式）
+// ============================================================
+inline std::wstring exe_dir() {
+    wchar_t buf[MAX_PATH] = {0};
+    GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    std::wstring p(buf);
+    size_t s = p.find_last_of(L"\\/");
+    return (s == std::wstring::npos) ? p : p.substr(0, s);
+}
+
+inline bool can_write_dir(const std::wstring& dir) {
+    std::wstring probe = dir + L"\\.fxwrite";
+    FILE* f = _wfopen(probe.c_str(), L"wb");
+    if (!f) return false;
+    fclose(f);
+    _wremove(probe.c_str());
+    return true;
+}
+
+inline std::wstring app_config_path() {
+    wchar_t buf[MAX_PATH] = {0};
+    if (GetEnvironmentVariableW(L"APPDATA", buf, MAX_PATH) > 0) {
+        std::wstring dir = std::wstring(buf) + L"\\filexfer";
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        if (can_write_dir(dir)) return dir + L"\\config.ini";
+    }
+    return exe_dir() + L"\\filexfer-config.ini";
+}
+
+inline std::vector<std::string> read_text_lines(const std::wstring& path) {
+    std::vector<std::string> out;
+    FILE* f = _wfopen(path.c_str(), L"rb");
+    if (!f) return out;
+    std::string data;
+    char buf[8192];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) data.append(buf, n);
+    fclose(f);
+    // 记事本保存会带 UTF-8 BOM，跳过它
+    if (data.size() >= 3 && (unsigned char)data[0] == 0xEF &&
+        (unsigned char)data[1] == 0xBB && (unsigned char)data[2] == 0xBF)
+        data.erase(0, 3);
+    size_t i = 0;
+    while (i < data.size()) {
+        size_t j = data.find('\n', i);
+        size_t end = (j == std::string::npos) ? data.size() : j;
+        std::string line = data.substr(i, end - i);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty()) out.push_back(line);
+        if (j == std::string::npos) break;
+        i = j + 1;
+    }
+    return out;
+}
+
+inline bool write_text_lines(const std::wstring& path, const std::vector<std::string>& lines) {
+    FILE* f = _wfopen(path.c_str(), L"wb");
+    if (!f) return false;
+    for (const auto& l : lines) {
+        fwrite(l.data(), 1, l.size(), f);
+        fwrite("\r\n", 1, 2, f);
+    }
+    fclose(f);
+    return true;
 }

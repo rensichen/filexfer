@@ -18,11 +18,13 @@
 #include <shlobj.h>
 #include <shellapi.h>
 #include <commdlg.h>
+#include <dwmapi.h>
 
 #include <string>
 #include <vector>
 #include <deque>
 #include <algorithm>
+#include <cmath>
 
 // ---------------- 控件 ID ----------------
 enum {
@@ -32,12 +34,16 @@ enum {
     IDC_EDT_ADDR, IDC_BTN_CONNECT, IDC_FILES,
     IDC_BTN_ALL, IDC_EDT_OUT, IDC_BTN_OUT,
     IDC_STATUS, IDC_BTN_DL, IDC_CHK_VERIFY, IDC_BTN_OPEN,
-    IDC_SHARE, IDC_BTN_ADDFOLDER, IDC_BTN_ADDFILE, IDC_BTN_REMOVE, IDC_BTN_CLEAR
+    IDC_SHARE, IDC_BTN_ADDFOLDER, IDC_BTN_ADDFILE, IDC_BTN_REMOVE, IDC_BTN_CLEAR,
+    IDC_ADDRMODE, IDC_BTN_BG, IDC_BTN_HIST
 };
 
 enum {
     ID_TRAY_SHOW = 2001, ID_TRAY_TOGGLE, ID_TRAY_EXIT, ID_TRAY_OPENDIR
 };
+
+// 外观菜单
+enum { ID_APP_BG_PICK = 2101, ID_APP_BG_CLEAR };
 
 #define WM_APP_LISTED    (WM_APP + 1)
 #define WM_APP_DLDONE    (WM_APP + 2)
@@ -88,17 +94,27 @@ static bool g_reallyExit = false;
 static UINT g_taskbarCreatedMsg = 0;
 static int  g_lastOk = 0, g_lastFail = 0;
 
+// ---- 外观 / 地址 / 收藏 ----
+static std::vector<NetAddr> g_addrs;          // 本机地址（已按类型排序）
+static int  g_addrMode = 0;                   // 0=自动，>0 => g_addrs[g_addrMode-1]
+static std::wstring g_bgPath;                 // 自定义背景图
+static Gdiplus::Image* g_bgImage = nullptr;   // 背景图缓存
+static std::vector<std::string> g_hosts;      // 收藏的对方地址（host:port）
+
+// ---- 下载批次整体进度 ----
+static u64  g_batchDoneAcc = 0, g_batchTotal = 0;   // 已完成文件字节 + 本批总字节
+
 // 控件
-static HWND hSegSend, hSegRecv;
+static HWND hSegSend, hSegRecv, hBgBtn;
 static HWND hShareList, hAddDirBtn, hAddFileBtn, hRemoveBtn, hClearBtn, hPortEdit;
-static HWND hShareBtn, hCopyBtn, hLog;
+static HWND hShareBtn, hCopyBtn, hLog, hAddrMode;
 
 // 分享内容（可以是多个文件夹和多个单独文件）
 static std::vector<ShareItem> g_share;
 static std::vector<ShareFile> g_shareIndex;
 static CRITICAL_SECTION g_sharecs;
 static std::wstring g_shareSummary = L"还没有添加内容";
-static HWND hAddrEdit, hConnectBtn, hFiles, hAllBtn;
+static HWND hAddrEdit, hConnectBtn, hHistBtn, hFiles, hAllBtn;
 static HWND hOutEdit, hOutBtn, hDlBtn, hVerifyBtn, hOpenBtn;
 
 // 日志队列
@@ -120,17 +136,17 @@ static int  g_remotePort = 7801;
 
 // ------------------------- 布局 -------------------------
 struct Layout {
-    RECT header, seg1, seg2;
+    RECT header, seg1, seg2, bgBtn;
 
     RECT s1, s2, s3;
     RECT s1Label, s1Summary, shareList;
     RECT btnAddDir, btnAddFile, btnRemove, btnClear;
     RECT portLabel, portBox, portHint;
-    RECT shareBtn, stateText, urlText, copyBtn;
+    RECT shareBtn, stateText, urlText, addrMode, copyBtn;
     RECT logLabel, logList;
 
     RECT r1, r2, r3;
-    RECT r1Label, addrBox, connectBtn;
+    RECT r1Label, addrBox, connectBtn, histBtn;
     RECT r2Label, allBtn, filesList;
     RECT outLabel, outBox, outBtn;
     RECT progress, statusText, dlBtn, verifyChk, openBtn;
@@ -143,8 +159,9 @@ static RECT R(int x, int y, int w, int h) {
 
 static void BuildLayout() {
     L.header = R(0, 0, 880, 76);
-    L.seg1 = R(596, 18, 130, 40);
-    L.seg2 = R(726, 18, 130, 40);
+    L.seg1 = R(508, 18, 130, 40);
+    L.seg2 = R(638, 18, 130, 40);
+    L.bgBtn = R(788, 20, 68, 36);
 
     // ---- 发送 ----
     L.s1 = R(16, 92, 848, 214);
@@ -161,9 +178,10 @@ static void BuildLayout() {
 
     L.s2 = R(16, 318, 848, 104);
     L.shareBtn = R(36, 348, 152, 44);
-    L.stateText = R(206, 334, 440, 22);
-    L.urlText = R(206, 356, 440, 32);
-    L.copyBtn = R(660, 348, 184, 44);
+    L.stateText = R(206, 330, 400, 22);
+    L.urlText = R(206, 352, 330, 34);
+    L.addrMode = R(544, 354, 148, 28);
+    L.copyBtn = R(700, 348, 128, 40);
 
     L.s3 = R(16, 434, 848, 294);
     L.logLabel = R(36, 446, 300, 20);
@@ -171,9 +189,10 @@ static void BuildLayout() {
 
     // ---- 接收 ----
     L.r1 = R(16, 92, 848, 104);
-    L.r1Label = R(36, 102, 300, 20);
+    L.r1Label = R(36, 102, 400, 20);
     L.addrBox = R(36, 126, 556, 40);
     L.connectBtn = R(604, 126, 116, 40);
+    L.histBtn = R(728, 126, 100, 40);
 
     L.r2 = R(16, 208, 848, 300);
     L.r2Label = R(36, 218, 300, 20);
@@ -196,10 +215,105 @@ static void log_w(const std::wstring& msg) {
     SYSTEMTIME st; GetLocalTime(&st);
     wchar_t ts[32];
     swprintf(ts, 32, L"[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
+    std::wstring line = std::wstring(ts) + msg;
     EnterCriticalSection(&g_cs);
-    g_logq.push_back(std::wstring(ts) + msg);
+    g_logq.push_back(line);
     while (g_logq.size() > 2000) g_logq.pop_front();
     LeaveCriticalSection(&g_cs);
+
+    // 排查用：设置环境变量 FILEXFER_LOGFILE=1 时，额外写一份到 exe 同目录的 filexfer-log.txt
+    static int s_dbg = -1;
+    if (s_dbg < 0) {
+        wchar_t b[8] = {0};
+        s_dbg = (GetEnvironmentVariableW(L"FILEXFER_LOGFILE", b, 8) > 0 && b[0] == L'1') ? 1 : 0;
+    }
+    if (s_dbg) {
+        FILE* f = _wfopen(L"filexfer-log.txt", L"ab");
+        if (f) {
+            std::string u8 = w_to_u8(line);
+            u8 += "\r\n";
+            fwrite(u8.data(), 1, u8.size(), f);
+            fclose(f);
+        }
+    }
+}
+
+// ------------------------- 配置（收藏地址 / 背景图）-------------------------
+static void LoadConfig() {
+    g_hosts.clear();
+    g_bgPath.clear();
+    g_addrMode = 0;
+    for (const auto& line : read_text_lines(app_config_path())) {
+        if (line.rfind("host=", 0) == 0) {
+            std::string v = line.substr(5);
+            if (!v.empty() && g_hosts.size() < 30) g_hosts.push_back(v);
+        } else if (line.rfind("background=", 0) == 0) {
+            g_bgPath = u8_to_w(line.substr(11));
+        } else if (line.rfind("addrmode=", 0) == 0) {
+            g_addrMode = atoi(line.substr(9).c_str());
+        }
+    }
+}
+
+static void SaveConfig() {
+    std::vector<std::string> lines;
+    for (const auto& h : g_hosts) lines.push_back("host=" + h);
+    if (!g_bgPath.empty()) lines.push_back("background=" + w_to_u8(g_bgPath));
+    lines.push_back("addrmode=" + std::to_string(g_addrMode));
+    write_text_lines(app_config_path(), lines);
+}
+
+// 记住一个对方地址（去重并置顶）
+static void RememberHost(const std::string& hp) {
+    if (hp.empty()) return;
+    for (auto it = g_hosts.begin(); it != g_hosts.end(); ++it) {
+        if (*it == hp) { g_hosts.erase(it); break; }
+    }
+    g_hosts.insert(g_hosts.begin(), hp);
+    if (g_hosts.size() > 30) g_hosts.resize(30);
+    SaveConfig();
+}
+
+// ------------------------- 分享地址选择（局域网 / 内网穿透 / IPv6）---------
+static void RefreshAddrs() {
+    g_addrs = local_addresses();
+}
+
+static const wchar_t* KindLabel(int kind) {
+    switch (kind) {
+        case AK_TAILSCALE: return L"内网穿透";
+        case AK_LAN4:      return L"局域网";
+        case AK_IPV6:      return L"IPv6";
+        case AK_PUBLIC4:   return L"公网";
+        default:           return L"地址";
+    }
+}
+
+static std::string PickHostForShare() {
+    if (g_addrMode > 0 && g_addrMode <= (int)g_addrs.size()) return g_addrs[g_addrMode - 1].ip;
+    if (!g_addrs.empty()) return g_addrs[0].ip;
+    return "";
+}
+
+static std::wstring UrlFor(const std::string& ip) {
+    if (ip.empty()) return L"";
+    if (ip.find(':') != std::string::npos)
+        return L"http://[" + u8_to_w(ip) + L"]:" + std::to_wstring(g_port);
+    return L"http://" + u8_to_w(ip) + L":" + std::to_wstring(g_port);
+}
+
+// 背景图缓存
+static void LoadBackgroundImage() {
+    delete g_bgImage;
+    g_bgImage = nullptr;
+    if (g_bgPath.empty()) return;
+    Gdiplus::Image* img = Gdiplus::Image::FromFile(g_bgPath.c_str());
+    if (img && img->GetLastStatus() == Gdiplus::Ok) {
+        g_bgImage = img;
+    } else {
+        delete img;
+        g_bgPath.clear();
+    }
 }
 
 // ------------------------- 分享索引 -------------------------
@@ -697,6 +811,13 @@ static DWORD WINAPI list_thread(LPVOID p) {
     return 0;
 }
 
+// 日志里截断过长的服务端响应，避免把文件内容整段打进日志
+static std::wstring Shorten(const std::string& s, size_t maxlen = 120) {
+    std::wstring w = u8_to_w(s);
+    if (w.size() > maxlen) { w.resize(maxlen); w += L"…"; }
+    return w;
+}
+
 static bool pull_one_gui(Conn& c, const std::string& host, int port,
                          const Entry& e, const fs::path& outdir, bool verify, u64& moved_out) {
     moved_out = 0;
@@ -717,33 +838,53 @@ static bool pull_one_gui(Conn& c, const std::string& host, int port,
         return true;
     }
 
+    auto reconnect = [&]() -> bool {
+        c.close();
+        c.s = connect_to(host, port);
+        if (c.s == INVALID_SOCKET) return false;
+        return do_handshake(c);
+    };
+
     for (int attempt = 1; attempt <= 3; ++attempt) {
         if (attempt > 1) {
             log_w(L"正在重连...（第 " + std::to_wstring(attempt) + L" 次）");
-            c.close();
-            c.s = connect_to(host, port);
-            if (c.s == INVALID_SOCKET || !do_handshake(c)) { Sleep(1000); continue; }
+            if (!reconnect()) { Sleep(1000); continue; }
             if (fs::exists(part, ec)) have = (u64)fs::file_size(part, ec);
             if (ec) have = 0;
+        } else if (c.s == INVALID_SOCKET) {
+            if (!reconnect()) { Sleep(500); continue; }
         }
 
-        if (!c.writeLine("GET " + pct_encode(e.rel) + " " + std::to_string(have))) return false;
+        if (!c.writeLine("GET " + pct_encode(e.rel) + " " + std::to_string(have))) {
+            c.close();
+            Sleep(300);
+            continue;
+        }
         std::string line;
-        if (!c.readLine(line)) { Sleep(500); continue; }
+        if (!c.readLine(line)) { c.close(); Sleep(500); continue; }
         auto t = split_sp(line);
         if (t.empty() || t[0] != "OK") {
-            log_w(L"下载失败：" + u8_to_w(e.rel) + L" — " + u8_to_w(line));
+            // 服务端明确拒绝（ERR ...），此时没有后续二进制数据，可以直接放弃这个文件
+            log_w(L"下载失败：" + u8_to_w(e.rel) + L" — " + Shorten(line));
             return false;
         }
         u64 total = 0;
-        if (t.size() < 2 || !parse_u64(t[1], total)) return false;
+        if (t.size() < 2 || !parse_u64(t[1], total)) { c.close(); continue; }
         if (total != e.size) {
-            log_w(L"下载失败：文件大小在服务端发生了变化");
-            return false;
+            // 大小对不上：服务端后面还会继续发数据，必须断开重连，否则协议会错位
+            log_w(L"下载失败：文件大小在服务端发生了变化（列表 " +
+                  u8_to_w(human_size(e.size)) + L"，服务端 " + u8_to_w(human_size(total)) + L"）");
+            c.close();
+            continue;
         }
 
         FILE* f = _wfopen(part.wstring().c_str(), L"ab");
-        if (!f) { log_w(L"下载失败：无法写入 " + part.wstring()); return false; }
+        if (!f) {
+            // 写不了本地文件：同样要断开，避免残留字节污染下一次响应
+            log_w(L"下载失败：无法写入 " + part.wstring());
+            c.close();
+            return false;
+        }
 
         EnterCriticalSection(&g_dlcs);
         g_dlName = u8_to_w(e.rel);
@@ -778,6 +919,7 @@ static bool pull_one_gui(Conn& c, const std::string& host, int port,
 
         if (!ok) {
             log_w(L"传输中断：" + u8_to_w(e.rel) + L"（已写入 " + u8_to_w(human_size(done)) + L"）");
+            c.close();          // 断开，下次从 .part 续传
             Sleep(500);
             continue;
         }
@@ -853,7 +995,14 @@ static DWORD WINAPI download_thread(LPVOID p) {
 
         u64 moved = 0;
         bool ok = pull_one_gui(c, host, port, files[i], out, verify, moved);
-        if (ok) ++okc; else ++failc;
+        if (ok) {
+            ++okc;
+            EnterCriticalSection(&g_dlcs);
+            g_batchDoneAcc += files[i].size;   // 该文件已完成，累加到整体进度
+            LeaveCriticalSection(&g_dlcs);
+        } else {
+            ++failc;
+        }
         PostMessage(g_hwnd, WM_APP_FILEDONE,
                     (WPARAM)(i < idxs.size() ? idxs[i] : i), (LPARAM)(ok ? 1 : 0));
     }
@@ -872,8 +1021,26 @@ static DWORD WINAPI download_thread(LPVOID p) {
 // ============================================================
 //  绘制
 // ============================================================
+// 把图片按"铺满并居中裁剪"的方式画进 box
+static void CoverDraw(Gdiplus::Graphics& g, Gdiplus::Image* img, const Gdiplus::RectF& box) {
+    float iw = (float)img->GetWidth(), ih = (float)img->GetHeight();
+    if (iw <= 0 || ih <= 0) return;
+    float scale = (std::max)(box.Width / iw, box.Height / ih);
+    float dw = iw * scale, dh = ih * scale;
+    float dx = box.X + (box.Width - dw) / 2.0f;
+    float dy = box.Y + (box.Height - dh) / 2.0f;
+    g.DrawImage(img, Gdiplus::RectF(dx, dy, dw, dh));
+}
+
+// 卡片：轻微投影 + 半透明白底（背景可以透出一点，形成磨砂感）
 static void DrawCard(Gdiplus::Graphics& g, const RECT& rc) {
-    ui::FillRound(g, rc, S(12), ui::kCard);
+    for (int i = 3; i >= 1; --i) {
+        RECT sh = rc;
+        InflateRect(&sh, S(i), S(i));
+        OffsetRect(&sh, 0, S(1));
+        ui::FillRound(g, sh, S(12 + i), Gdiplus::Color(7, 15, 23, 42));
+    }
+    ui::FillRound(g, rc, S(12), Gdiplus::Color(242, 255, 255, 255));
     RECT b = rc;
     ui::StrokeRound(g, b, S(12), ui::kBorder, 1.0f);
 }
@@ -884,18 +1051,83 @@ static void DrawTextAt(Gdiplus::Graphics& g, const std::wstring& s, const RECT& 
     ui::DrawText(g, s, rc, f, c, a, vcenter);
 }
 
+// 图标字形：用正方形盒 + 中心对齐，避免基线导致的上下错位
+static void DrawGlyphAt(Gdiplus::Graphics& g, const wchar_t* glyph, const RECT& rc,
+                        Gdiplus::Font* font, const Gdiplus::Color& c) {
+    if (!glyph || !*glyph) return;
+    Gdiplus::StringFormat fmt;
+    fmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap | Gdiplus::StringFormatFlagsNoClip);
+    fmt.SetAlignment(Gdiplus::StringAlignmentCenter);
+    fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    Gdiplus::SolidBrush br(c);
+    Gdiplus::RectF r((Gdiplus::REAL)rc.left, (Gdiplus::REAL)rc.top,
+                     (Gdiplus::REAL)(rc.right - rc.left), (Gdiplus::REAL)(rc.bottom - rc.top));
+    g.DrawString(glyph, 1, font, r, &fmt, &br);
+}
+
+// 背景：自定义图片（做模糊）> 默认柔和光斑（缩小再放大 => 磨砂模糊感）
+static void DrawBackground(Gdiplus::Graphics& g, const RECT& rc) {
+    int W = rc.right - rc.left, H = rc.bottom - rc.top;
+    if (W <= 0 || H <= 0) return;
+
+    if (g_bgImage && g_bgImage->GetLastStatus() == Gdiplus::Ok) {
+        // 缩到很小再放大 => 便宜又柔和的模糊
+        int bw = W / 22, bh = H / 22;
+        if (bw < 8) bw = 8;
+        if (bh < 8) bh = 8;
+        Gdiplus::Bitmap small(bw, bh, PixelFormat32bppARGB);
+        {
+            Gdiplus::Graphics sg(&small);
+            sg.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+            CoverDraw(sg, g_bgImage, Gdiplus::RectF(0.0f, 0.0f, (Gdiplus::REAL)bw, (Gdiplus::REAL)bh));
+        }
+        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+        g.DrawImage(&small, Gdiplus::Rect(rc.left, rc.top, W, H));
+        // 压一层浅色，保证文字对比度
+        ui::FillRect(g, rc, Gdiplus::Color(120, 246, 248, 252));
+        return;
+    }
+
+    // 默认背景：柔和彩色光斑（先画在很小的位图上再放大，天然模糊）
+    {
+        int bw = W / 16, bh = H / 16;
+        if (bw < 8) bw = 8;
+        if (bh < 8) bh = 8;
+        Gdiplus::Bitmap small(bw, bh, PixelFormat32bppARGB);
+        {
+            Gdiplus::Graphics sg(&small);
+            sg.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            Gdiplus::SolidBrush base(Gdiplus::Color(255, 245, 247, 252));
+            sg.FillRectangle(&base, 0, 0, bw, bh);
+            auto blob = [&](float cx, float cy, float r, Gdiplus::Color c) {
+                Gdiplus::SolidBrush b(c);
+                sg.FillEllipse(&b, cx - r, cy - r, r * 2.0f, r * 2.0f);
+            };
+            blob(bw * 0.10f, bh * 0.05f, bw * 0.55f, Gdiplus::Color(150, 96, 165, 250));   // 蓝
+            blob(bw * 0.90f, bh * 0.15f, bw * 0.50f, Gdiplus::Color(120, 167, 139, 250));  // 紫
+            blob(bw * 0.55f, bh * 0.98f, bw * 0.65f, Gdiplus::Color(90, 125, 211, 252));   // 浅蓝
+        }
+        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+        g.DrawImage(&small, Gdiplus::Rect(rc.left, rc.top, W, H));
+        // 提高亮度，避免卡片和文字对比度不足
+        ui::FillRect(g, rc, Gdiplus::Color(170, 249, 250, 253));
+    }
+}
+
 static void DrawHeader(Gdiplus::Graphics& g, const RECT& client) {
     (void)client;
     RECT hr = L.header;
-    ui::FillRect(g, hr, ui::kCard);
+    ui::FillRect(g, hr, Gdiplus::Color(252, 255, 255, 255));
     RECT line = R(0, 75, 880, 1);
     ui::FillRect(g, line, ui::kBorder);
 
     // logo
     if (g_logo) {
-        Gdiplus::Rect dst(S(22), S(20), S(36), S(36));
+        RECT dst = R(22, 20, 36, 36);
         g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-        g.DrawImage(g_logo, dst);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+        g.DrawImage(g_logo, Gdiplus::Rect(dst.left, dst.top,
+                                          dst.right - dst.left, dst.bottom - dst.top));
     }
 
     RECT t1 = R(70, 14, 300, 28);
@@ -941,6 +1173,7 @@ static void DrawSendPanel(Gdiplus::Graphics& g) {
         DrawTextAt(g, L"还没有开始分享", L.stateText, g_fBody, ui::kMuted);
         DrawTextAt(g, L"添加文件夹或文件后，点「开始分享」", L.urlText, g_fSmall, ui::kFaint);
     }
+    DrawTextAt(g, L"地址", L.addrMode, g_fTiny, ui::kFaint, ui::HRight);
 
     // 卡片 3：日志
     DrawCard(g, L.s3);
@@ -963,31 +1196,60 @@ static void DrawReceivePanel(Gdiplus::Graphics& g) {
     DrawTextAt(g, g_statusText, L.statusText, g_fSmall, ui::kMuted);
 }
 
+// 32bpp 画布 + 预乘 alpha + AlphaBlend：
+// 支持半透明卡片和窗口亚克力（不支持的机器上自动退化为不透明）
 static void PaintAll(HDC hdc) {
     RECT client; GetClientRect(g_hwnd, &client);
     int w = client.right, h = client.bottom;
+    if (w <= 0 || h <= 0) return;
 
-    HDC mem = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
-    HBITMAP old = (HBITMAP)SelectObject(mem, bmp);
+    static HBITMAP s_bmp = nullptr;
+    static HDC     s_mem = nullptr;
+    static void*   s_bits = nullptr;
+    static int     s_w = 0, s_h = 0;
+
+    if (!s_mem) s_mem = CreateCompatibleDC(hdc);
+    if (!s_bmp || s_w != w || s_h != h) {
+        if (s_bmp) { DeleteObject(s_bmp); s_bmp = nullptr; }
+        BITMAPINFO bi; memset(&bi, 0, sizeof(bi));
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;          // top-down
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        s_bmp = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &s_bits, nullptr, 0);
+        s_w = w; s_h = h;
+        if (!s_bmp || !s_bits) return;
+    }
+
+    int stride = w * 4;
+    memset(s_bits, 0, (size_t)stride * (size_t)h);
 
     {
-        Gdiplus::Graphics g(mem);
+        Gdiplus::Bitmap surf(w, h, stride, PixelFormat32bppPARGB, (BYTE*)s_bits);
+        Gdiplus::Graphics g(&surf);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+        g.SetCompositingMode(Gdiplus::CompositingModeSourceOver);
 
-        // 背景
-        ui::FillRect(g, client, ui::kBg);
+        DrawBackground(g, client);
         DrawHeader(g, client);
-
         if (g_mode == 0) DrawSendPanel(g);
         else DrawReceivePanel(g);
     }
 
-    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, old);
-    DeleteObject(bmp);
-    DeleteDC(mem);
+    // 窗口本身不做透明（各系统 DWM 合成差异太大），统一 alpha=255 后直接贴图
+    {
+        BYTE* p = (BYTE*)s_bits;
+        for (int y = 0; y < h; ++y) {
+            BYTE* row = p + (size_t)y * (size_t)stride;
+            for (int x = 0; x < w; ++x, row += 4) row[3] = 255;
+        }
+    }
+    HGDIOBJ old = SelectObject(s_mem, s_bmp);
+    BitBlt(hdc, 0, 0, w, h, s_mem, 0, 0, SRCCOPY);
+    SelectObject(s_mem, old);
 }
 
 // ------------------------- 自绘按钮 -------------------------
@@ -1002,7 +1264,10 @@ static BtnKind KindOf(int id) {
         case IDC_BTN_OUT:     return BK_SECONDARY;
         case IDC_BTN_COPY:    return BK_SECONDARY;
         case IDC_BTN_OPEN:    return BK_SECONDARY;
+        case IDC_BTN_HIST:    return BK_SECONDARY;
+        case IDC_BTN_BG:      return BK_SECONDARY;
         case IDC_BTN_ALL:     return BK_TOGGLE;
+        case IDC_ADDRMODE:    return BK_TOGGLE;
         case IDC_CHK_VERIFY:  return BK_CHECK;
         case IDC_BTN_SEND:
         case IDC_BTN_RECV:    return BK_SEG;
@@ -1021,6 +1286,9 @@ static const wchar_t* IconOf(int id) {
         case IDC_BTN_SEND:    return L"\xE898";   // upload
         case IDC_BTN_RECV:    return L"\xE896";   // download
         case IDC_BTN_ALL:     return L"\xE73E";   // check
+        case IDC_ADDRMODE:    return L"\xE774";   // globe
+        case IDC_BTN_HIST:    return L"\xE81C";   // history
+        case IDC_BTN_BG:      return L"\xE790";   // color
         default:              return nullptr;
     }
 }
@@ -1113,38 +1381,34 @@ static void DrawButtonGdi(const DRAWITEMSTRUCT* dis) {
     if (border.GetValue() != bg.GetValue())
         ui::StrokeRound(g, fill, S(kind == BK_SEG ? 9 : 8), border, 1.2f);
 
-    // 图标 + 文字，整体居中
+    // 图标 + 文字整体居中（图标用正方形盒中心对齐，修正边缘/上下错位）
     const wchar_t* iconCh = IconOf(id);
     Gdiplus::Font* textFont = (kind == BK_SEG) ? g_fBold : g_fBody;
-    float textW = 0, textH = 0;
-    if (!label.empty()) {
-        Gdiplus::RectF box;
-        g.MeasureString(label.c_str(), (INT)label.size(), textFont, Gdiplus::PointF(0, 0), &box);
-        textW = box.Width;
-        textH = box.Height;
-    }
-    float iconW = 0;
-    if (iconCh) iconW = (float)S(18) + (float)S(8);
+    Gdiplus::RectF tbox(0, 0, 0, 0);
+    if (!label.empty())
+        g.MeasureString(label.c_str(), (INT)label.size(), textFont, Gdiplus::PointF(0, 0), &tbox);
 
-    float totalW = textW + iconW;
+    float iconBox = (float)S(20);
+    float gap = iconCh ? (float)S(5) : 0.0f;
+    float totalW = tbox.Width + (iconCh ? iconBox + gap : 0.0f);
     float x = (float)rc.left + ((float)(rc.right - rc.left) - totalW) / 2.0f;
     float cy = (float)(rc.top + rc.bottom) / 2.0f;
 
     if (iconCh) {
         RECT ir;
-        ir.left = (LONG)x;
-        ir.right = ir.left + S(20);
-        ir.top = (LONG)(cy - S(11));
-        ir.bottom = (LONG)(cy + S(11));
-        DrawTextAt(g, iconCh, ir, g_fIconBig, fg, ui::HCenter);
-        x += (float)S(18) + (float)S(8);
+        ir.left   = (LONG)floorf(x);
+        ir.right  = (LONG)floorf(x + iconBox);
+        ir.top    = (LONG)floorf(cy - iconBox / 2.0f);
+        ir.bottom = (LONG)floorf(cy + iconBox / 2.0f);
+        DrawGlyphAt(g, iconCh, ir, g_fIconBig, fg);
+        x += iconBox + gap;
     }
     if (!label.empty()) {
         RECT tr;
-        tr.left = (LONG)x;
-        tr.right = (LONG)(x + textW + S(4));
-        tr.top = (LONG)(cy - textH);
-        tr.bottom = (LONG)(cy + textH);
+        tr.left   = (LONG)floorf(x);
+        tr.right  = (LONG)floorf(x + tbox.Width + (float)S(2));
+        tr.top    = (LONG)floorf(cy - tbox.Height / 2.0f);
+        tr.bottom = (LONG)floorf(cy + tbox.Height / 2.0f);
         DrawTextAt(g, label, tr, textFont, fg);
     }
 }
@@ -1238,14 +1502,141 @@ static void TrayMenu() {
 // ============================================================
 static void UpdateUrl() {
     g_url.clear();
-    auto ips = local_ipv4s();
-    std::string ts, lan;
-    for (auto& ip : ips) {
-        if (is_tailscale_ip(ip) && ts.empty()) ts = ip;
-        else if (!is_tailscale_ip(ip) && ip.rfind("127.", 0) != 0 && lan.empty()) lan = ip;
+    if (!g_serverRunning) return;
+    std::string ip = PickHostForShare();
+    std::wstring u = UrlFor(ip);
+    if (!u.empty()) g_url = w_to_u8(u);
+}
+
+// 地址选择按钮上的文字
+static void SyncAddrButton() {
+    if (!hAddrMode) return;
+    std::wstring t = L"自动";
+    if (g_addrMode > 0 && g_addrMode <= (int)g_addrs.size())
+        t = KindLabel(g_addrs[g_addrMode - 1].kind);
+    SetWindowTextW(hAddrMode, t.c_str());
+    InvalidateRect(hAddrMode, nullptr, FALSE);
+}
+
+// 弹出"分享地址"菜单：自动 / 局域网 / 内网穿透 / IPv6
+static void ShowAddrMenu() {
+    RefreshAddrs();
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING | (g_addrMode == 0 ? MF_CHECKED : 0), 1, L"自动选择（推荐）");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    for (size_t i = 0; i < g_addrs.size(); ++i) {
+        std::wstring text = std::wstring(KindLabel(g_addrs[i].kind)) + L"   " + u8_to_w(g_addrs[i].ip);
+        AppendMenuW(m, MF_STRING | (g_addrMode == (int)i + 1 ? MF_CHECKED : 0),
+                    (UINT_PTR)(100 + i), text.c_str());
     }
-    if (!ts.empty()) g_url = "http://" + ts + ":" + std::to_string(g_port);
-    else if (!lan.empty()) g_url = "http://" + lan + ":" + std::to_string(g_port);
+    if (g_addrs.empty())
+        AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"（没有找到可用地址）");
+
+    RECT r; GetWindowRect(hAddrMode, &r);
+    POINT pt = { r.left, r.bottom };
+    int cmd = (int)TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+                                  pt.x, pt.y, 0, g_hwnd, nullptr);
+    DestroyMenu(m);
+
+    int newMode = g_addrMode;
+    if (cmd >= 100) {
+        size_t i = (size_t)(cmd - 100);
+        newMode = (i < g_addrs.size()) ? (int)i + 1 : 0;
+    } else if (cmd == 1) {
+        newMode = 0;
+    } else {
+        return;
+    }
+    if (newMode == g_addrMode) return;
+    g_addrMode = newMode;
+    SaveConfig();
+    SyncAddrButton();
+    if (g_serverRunning) {
+        UpdateUrl();
+        std::wstring u = u8_to_w(g_url);
+        log_w(L"已切换分享地址：" + (u.empty() ? std::wstring(L"—") : u));
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+    }
+}
+
+// 弹出"历史地址"菜单（收藏的对方 IP）
+static void ShowHostMenu() {
+    HMENU m = CreatePopupMenu();
+    size_t n = (g_hosts.size() < 20) ? g_hosts.size() : 20;
+    if (n == 0) {
+        AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"（还没有连接过任何地址）");
+    } else {
+        for (size_t i = 0; i < n; ++i) {
+            std::wstring t = u8_to_w(g_hosts[i]);
+            AppendMenuW(m, MF_STRING, (UINT_PTR)(200 + i), t.c_str());
+        }
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, 999, L"清空历史");
+    }
+    RECT r; GetWindowRect(hHistBtn, &r);
+    POINT pt = { r.left, r.bottom };
+    int cmd = (int)TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+                                  pt.x, pt.y, 0, g_hwnd, nullptr);
+    DestroyMenu(m);
+
+    if (cmd >= 200 && cmd < 200 + 100) {
+        size_t i = (size_t)(cmd - 200);
+        if (i < g_hosts.size()) SetWindowTextW(hAddrEdit, u8_to_w(g_hosts[i]).c_str());
+    } else if (cmd == 999) {
+        g_hosts.clear();
+        SaveConfig();
+        log_w(L"已清空历史地址");
+    }
+}
+
+// 选择自定义背景图
+static void PickBackground() {
+    wchar_t buf[1024] = {0};
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter = L"图片\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp\0所有文件\0*.*\0\0";
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = 1024;
+    ofn.lpstrTitle = L"选择背景图片";
+    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST;
+    if (!GetOpenFileNameW(&ofn)) return;
+    g_bgPath = buf;
+    LoadBackgroundImage();
+    SaveConfig();
+    if (g_bgImage) log_w(L"已设置背景图片");
+    else log_w(L"背景图片无法读取，已恢复默认");
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+// 外观菜单
+static void ShowAppearanceMenu() {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, ID_APP_BG_PICK, L"选择背景图片…");
+    AppendMenuW(m, MF_STRING | (g_bgPath.empty() ? MF_GRAYED : 0), ID_APP_BG_CLEAR, L"清除背景图片");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, 3, L"重新检测本机地址");
+    RECT r; GetWindowRect(hBgBtn, &r);
+    POINT pt = { r.left, r.bottom };
+    int cmd = (int)TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+                                  pt.x, pt.y, 0, g_hwnd, nullptr);
+    DestroyMenu(m);
+    if (cmd == ID_APP_BG_PICK) {
+        PickBackground();
+    } else if (cmd == ID_APP_BG_CLEAR) {
+        g_bgPath.clear();
+        LoadBackgroundImage();
+        SaveConfig();
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+        log_w(L"已清除背景图片");
+    } else if (cmd == 3) {
+        RefreshAddrs();
+        SyncAddrButton();
+        UpdateUrl();
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+        log_w(L"已重新检测本机地址，共 " + std::to_wstring(g_addrs.size()) + L" 个可用");
+    }
 }
 
 static void SetStatus(const std::wstring& s) {
@@ -1301,6 +1692,11 @@ static void StartServer() {
     EnableWindow(hRemoveBtn, FALSE);
     EnableWindow(hClearBtn, FALSE);
     EnableWindow(hPortEdit, FALSE);
+
+    // 重新枚举本机地址（GetAdaptersAddresses，过滤虚拟网卡），选一个可用的
+    RefreshAddrs();
+    if (g_addrMode > (int)g_addrs.size()) g_addrMode = 0;
+    SyncAddrButton();
     UpdateUrl();
 
     u64 total = 0;
@@ -1309,10 +1705,14 @@ static void StartServer() {
           std::to_wstring(idx.size()) + L" 个文件（" + u8_to_w(human_size(total)) +
           L"），端口 " + std::to_wstring(port));
 
-    std::string v6 = find_global_ipv6();
-    if (!v6.empty())
-        log_w(L"IPv6 直连地址（对方没装 Tailscale 时可用）：http://[" +
-              u8_to_w(v6) + L"]:" + std::to_wstring(port));
+    if (g_addrs.empty()) {
+        log_w(L"警告：没有找到可用的本机地址，请检查网络连接");
+    } else {
+        for (const auto& a : g_addrs)
+            log_w(std::wstring(L"可用地址 · ") + KindLabel(a.kind) + L"：" + UrlFor(a.ip));
+    }
+    if (!g_url.empty())
+        log_w(L"当前分享地址：" + u8_to_w(g_url) + L"（可点「地址」按钮切换）");
     log_w(L"把地址发给朋友，用浏览器打开就能下载");
 
     InvalidateRect(g_hwnd, nullptr, FALSE);
@@ -1401,20 +1801,70 @@ static bool ParseAddr(const std::wstring& in, std::string& host, int& port) {
     return !host.empty() && port > 0 && port < 65536;
 }
 
+// 远程列表的显示模型：顶部是"文件夹"快捷行（勾一下=整包下载），下面是所有文件行
+struct RemoteRow {
+    bool        isFile;
+    size_t      fileIdx;   // 文件行 => g_remote 下标
+    std::string prefix;    // 文件夹行 => 以 / 结尾的前缀
+    u64         size;
+    std::wstring label;
+};
+static std::vector<RemoteRow> g_rows;
+static std::vector<int> g_rowOfFile;    // g_remote 下标 -> 列表行号
+
 static void FillRemoteList() {
+    g_rows.clear();
+    g_rowOfFile.assign(g_remote.size(), -1);
     ListView_DeleteAllItems(hFiles);
+
+    // 1) 顶层文件夹（勾选它 = 下载整个文件夹）
+    std::vector<std::string> dirs;
+    for (const auto& e : g_remote) {
+        size_t p = e.rel.find('/');
+        if (p == std::string::npos) continue;
+        std::string d = e.rel.substr(0, p);
+        if (std::find(dirs.begin(), dirs.end(), d) == dirs.end()) dirs.push_back(d);
+    }
+    std::sort(dirs.begin(), dirs.end());
+
+    for (const auto& d : dirs) {
+        RemoteRow r;
+        r.isFile = false;
+        r.fileIdx = 0;
+        r.prefix = d + "/";
+        r.size = 0;
+        size_t cnt = 0;
+        for (const auto& e : g_remote) {
+            if (e.rel.rfind(r.prefix, 0) == 0) { r.size += e.size; ++cnt; }
+        }
+        r.label = L"[文件夹] " + u8_to_w(d) + L"   (" + std::to_wstring(cnt) + L" 个文件)";
+        g_rows.push_back(r);
+    }
+
+    // 2) 所有文件
     for (size_t i = 0; i < g_remote.size(); ++i) {
+        RemoteRow r;
+        r.isFile = true;
+        r.fileIdx = i;
+        r.size = g_remote[i].size;
+        r.label = u8_to_w(g_remote[i].rel);
+        g_rowOfFile[i] = (int)g_rows.size();
+        g_rows.push_back(r);
+    }
+
+    // 3) 填进 ListView
+    for (size_t i = 0; i < g_rows.size(); ++i) {
         LVITEMW it; memset(&it, 0, sizeof(it));
         it.mask = LVIF_TEXT | LVIF_PARAM;
         it.iItem = (int)i;
         it.lParam = (LPARAM)i;
-        std::wstring name = u8_to_w(g_remote[i].rel);
-        it.pszText = (LPWSTR)name.c_str();
+        it.pszText = (LPWSTR)g_rows[i].label.c_str();
         ListView_InsertItem(hFiles, &it);
 
-        std::wstring sz = u8_to_w(human_size(g_remote[i].size));
+        std::wstring sz = u8_to_w(g_rows[i].isFile ? human_size(g_rows[i].size)
+                                                   : human_size(g_rows[i].size));
         ListView_SetItemText(hFiles, (int)i, 1, (LPWSTR)sz.c_str());
-        ListView_SetItemText(hFiles, (int)i, 2, (LPWSTR)L"未下载");
+        ListView_SetItemText(hFiles, (int)i, 2, (LPWSTR)(g_rows[i].isFile ? L"未下载" : L"文件夹"));
     }
     ListView_SetItemState(hFiles, (UINT)-1, 0, LVIS_SELECTED | LVIS_FOCUSED);
 }
@@ -1429,21 +1879,32 @@ static void StartDownload() {
         return;
     }
 
+    // 收集勾选：文件夹行 => 其下全部文件；文件行 => 该文件
+    std::vector<char> picked(g_remote.size(), 0);
     int n = ListView_GetItemCount(hFiles);
-    std::vector<Entry> sel;
-    std::vector<size_t> selIdx;
     for (int i = 0; i < n; ++i) {
-        if (ListView_GetCheckState(hFiles, i)) {
-            LVITEMW it; memset(&it, 0, sizeof(it));
-            it.mask = LVIF_PARAM; it.iItem = i;
-            if (ListView_GetItem(hFiles, &it)) {
-                size_t idx = (size_t)it.lParam;
-                if (idx < g_remote.size()) { sel.push_back(g_remote[idx]); selIdx.push_back(idx); }
-            }
+        if (!ListView_GetCheckState(hFiles, i)) continue;
+        if (i < 0 || i >= (int)g_rows.size()) continue;
+        const RemoteRow& r = g_rows[i];
+        if (r.isFile) {
+            if (r.fileIdx < g_remote.size()) picked[r.fileIdx] = 1;
+        } else {
+            for (size_t k = 0; k < g_remote.size(); ++k)
+                if (g_remote[k].rel.rfind(r.prefix, 0) == 0) picked[k] = 1;
         }
     }
+
+    std::vector<Entry> sel;
+    std::vector<size_t> selIdx;
+    u64 batchTotal = 0;
+    for (size_t k = 0; k < g_remote.size(); ++k) {
+        if (!picked[k]) continue;
+        sel.push_back(g_remote[k]);
+        selIdx.push_back(k);
+        batchTotal += g_remote[k].size;
+    }
     if (sel.empty()) {
-        MessageBoxW(g_hwnd, L"请先勾选要下载的文件（点最左边的方框）", L"提示", MB_ICONINFORMATION);
+        MessageBoxW(g_hwnd, L"请先勾选要下载的文件或文件夹（点最左边的方框）", L"提示", MB_ICONINFORMATION);
         return;
     }
 
@@ -1463,6 +1924,7 @@ static void StartDownload() {
     InterlockedExchange(&g_dlActive, 1);
     EnterCriticalSection(&g_dlcs);
     g_dlDone = 0; g_dlTotal = 0; g_dlSpeed = 0; g_dlIndex = 0; g_dlCount = (int)sel.size();
+    g_batchDoneAcc = 0; g_batchTotal = batchTotal;
     LeaveCriticalSection(&g_dlcs);
 
     g_progressPct = 0;
@@ -1510,20 +1972,43 @@ static void DrainLog() {
 static void UpdateProgressUi() {
     if (!InterlockedCompareExchange(&g_dlActive, 1, 1)) return;
 
-    u64 done = 0, total = 0; double sp = 0; int idx = 0, cnt = 0; std::wstring name;
+    u64 done = 0, total = 0, bacc = 0, btot = 0;
+    double sp = 0;
+    int idx = 0, cnt = 0;
     EnterCriticalSection(&g_dlcs);
     done = g_dlDone; total = g_dlTotal; sp = g_dlSpeed;
-    name = g_dlName; idx = g_dlIndex; cnt = g_dlCount;
+    idx = g_dlIndex; cnt = g_dlCount;
+    bacc = g_batchDoneAcc; btot = g_batchTotal;
     LeaveCriticalSection(&g_dlcs);
 
-    int pct = total ? (int)(done * 100 / total) : 0;
+    // 整体进度 = 已完成文件的字节 + 当前文件已下载字节
+    u64 bdone = bacc + done;
+    if (btot && bdone > btot) bdone = btot;
+    int pct = 0;
+    if (btot) pct = (int)(bdone * 100 / btot);
+    else if (total) pct = (int)(done * 100 / total);
+    if (pct > 100) pct = 100;
     g_progressPct = pct;
 
+    // 剩余时间
+    std::wstring eta;
+    if (sp > 1024.0 && btot > bdone) {
+        double secs = (double)(btot - bdone) / sp;
+        wchar_t eb[64];
+        if (secs >= 3600.0)      swprintf(eb, 64, L"剩 %.1f 小时", secs / 3600.0);
+        else if (secs >= 60.0)   swprintf(eb, 64, L"剩 %d 分 %d 秒", (int)(secs / 60), (int)secs % 60);
+        else                     swprintf(eb, 64, L"剩 %.0f 秒", secs);
+        eta = eb;
+    }
+
     wchar_t buf[512];
-    swprintf(buf, 512, L"第 %d/%d 个  %s    %s / %s    %s/s",
-             idx, cnt > 0 ? cnt : 1, name.c_str(),
-             u8_to_w(human_size(done)).c_str(), u8_to_w(human_size(total)).c_str(),
-             u8_to_w(human_size((u64)sp)).c_str());
+    swprintf(buf, 512, L"第 %d/%d 个 · 整体 %d%% · %s / %s · %s/s%s%s",
+             idx, cnt > 0 ? cnt : 1, pct,
+             u8_to_w(human_size(bdone)).c_str(),
+             u8_to_w(human_size(btot)).c_str(),
+             u8_to_w(human_size((u64)sp)).c_str(),
+             eta.empty() ? L"" : L" · ",
+             eta.empty() ? L"" : eta.c_str());
     g_statusText = buf;
 
     InvalidateRect(g_hwnd, &L.progress, FALSE);
@@ -1595,6 +2080,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case IDC_BTN_SEND: g_mode = 0; ApplyMode(); InvalidateRect(hwnd, nullptr, FALSE); break;
         case IDC_BTN_RECV: g_mode = 1; ApplyMode(); InvalidateRect(hwnd, nullptr, FALSE); break;
 
+        case IDC_ADDRMODE:
+            ShowAddrMenu();
+            break;
+        case IDC_BTN_BG:
+            ShowAppearanceMenu();
+            break;
+        case IDC_BTN_HIST:
+            ShowHostMenu();
+            break;
 
         case IDC_BTN_START:
             if (g_serverRunning) StopServer();
@@ -1655,7 +2149,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             GetWindowTextW(hAddrEdit, buf, 512);
             std::string host; int port = kDefaultPort;
             if (!ParseAddr(buf, host, port)) {
-                MessageBoxW(hwnd, L"地址格式不对，正确写法类似：\n100.95.140.120:7801",
+                MessageBoxW(hwnd, L"地址格式不对，正确写法类似：\n100.64.0.1:7801 或 http://192.168.1.5:7801",
                             L"提示", MB_ICONWARNING);
                 break;
             }
@@ -1767,15 +2261,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         break;
     }
 
-    case WM_APP_LISTED:
+    case WM_APP_LISTED: {
+        // 连接成功后记住这个地址，下次可以直接从「历史」里选
+        std::string hp = g_remoteHost + ":" + std::to_string(g_remotePort);
+        RememberHost(hp);
         FillRemoteList();
         break;
+    }
 
     case WM_APP_FILEDONE: {
-        int row = (int)wParam;
+        size_t remoteIdx = (size_t)wParam;
         bool ok = (lParam != 0);
-        if (row >= 0 && row < ListView_GetItemCount(hFiles))
-            ListView_SetItemText(hFiles, row, 2, (LPWSTR)(ok ? L"已完成" : L"失败"));
+        if (remoteIdx < g_rowOfFile.size()) {
+            int row = g_rowOfFile[remoteIdx];
+            if (row >= 0 && row < ListView_GetItemCount(hFiles))
+                ListView_SetItemText(hFiles, row, 2, (LPWSTR)(ok ? L"已完成" : L"失败"));
+        }
         break;
     }
 
@@ -1833,8 +2334,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 static void ApplyMode() {
     bool send = (g_mode == 0);
     HWND sendCtl[] = { hShareList, hAddDirBtn, hAddFileBtn, hRemoveBtn, hClearBtn,
-                       hPortEdit, hShareBtn, hCopyBtn, hLog };
-    HWND recvCtl[] = { hAddrEdit, hConnectBtn, hFiles, hAllBtn, hOutEdit, hOutBtn,
+                       hPortEdit, hShareBtn, hCopyBtn, hLog, hAddrMode };
+    HWND recvCtl[] = { hAddrEdit, hConnectBtn, hHistBtn, hFiles, hAllBtn, hOutEdit, hOutBtn,
                        hDlBtn, hVerifyBtn, hOpenBtn };
     for (HWND h : sendCtl) if (h) ShowWindow(h, send ? SW_SHOW : SW_HIDE);
     for (HWND h : recvCtl) if (h) ShowWindow(h, send ? SW_HIDE : SW_SHOW);
@@ -1882,9 +2383,10 @@ static HWND MkList(int id, const RECT& rc) {
 }
 
 static void CreateControls() {
-    // 顶部模式切换
+    // 顶部：模式切换 + 外观
     hSegSend = MkBtn(IDC_BTN_SEND, L"发送文件", L.seg1);
     hSegRecv = MkBtn(IDC_BTN_RECV, L"接收文件", L.seg2);
+    hBgBtn   = MkBtn(IDC_BTN_BG, L"外观", L.bgBtn);
 
     // ---- 发送面板 ----
     hShareList = MkList(IDC_SHARE, L.shareList);
@@ -1903,6 +2405,7 @@ static void CreateControls() {
     hPortEdit = MkEdit(IDC_EDT_PORT, L.portBox, false, L"7801");
     hShareBtn = MkBtn(IDC_BTN_START, L"开始分享", L.shareBtn);
     hCopyBtn  = MkBtn(IDC_BTN_COPY, L"复制地址", L.copyBtn);
+    hAddrMode = MkBtn(IDC_ADDRMODE, L"自动", L.addrMode);
 
     hLog = MkList(IDC_LOG, L.logList);
     {
@@ -1915,7 +2418,8 @@ static void CreateControls() {
     // ---- 接收面板 ----
     hAddrEdit   = MkEdit(IDC_EDT_ADDR, L.addrBox, false);
     hConnectBtn = MkBtn(IDC_BTN_CONNECT, L"连接", L.connectBtn);
-    SendMessageW(hAddrEdit, EM_SETCUEBANNER, TRUE, (LPARAM)L"100.95.140.120:7801");
+    hHistBtn    = MkBtn(IDC_BTN_HIST, L"历史", L.histBtn);
+    SendMessageW(hAddrEdit, EM_SETCUEBANNER, TRUE, (LPARAM)L"如 100.64.0.1:7801 或 192.168.1.5:7801");
 
     hFiles = MkList(IDC_FILES, L.filesList);
     ListView_SetExtendedListViewStyle(hFiles,
@@ -1944,6 +2448,11 @@ static void CreateControls() {
         SetWindowTextW(hOutEdit, d.c_str());
     }
 
+    // 恢复上次的地址类型
+    RefreshAddrs();
+    if (g_addrMode > (int)g_addrs.size()) g_addrMode = 0;
+    SyncAddrButton();
+
     FillShareList();
     ApplyMode();
 }
@@ -1971,6 +2480,14 @@ static void CreateFonts() {
     g_hUiFontSm = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                               DEFAULT_PITCH | FF_DONTCARE, cn);
+}
+
+// ============================================================
+//  窗口外观（Win11 圆角；老系统上调用失败无副作用）
+// ============================================================
+static void ApplyWindowStyle(HWND hwnd) {
+    int corner = 2;                   // DWMWCP_ROUND
+    DwmSetWindowAttribute(hwnd, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner, sizeof(corner));
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
@@ -2010,10 +2527,23 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
     CreateFonts();
 
-    // 应用图标（用于标题栏和托盘）
+    // 读配置（收藏地址 / 背景图 / 地址类型）
+    LoadConfig();
+    LoadBackgroundImage();
+
+    // 应用图标：logo 用大尺寸再缩放，锯齿更少（修图标边缘错位/发虚）
     HICON appIcon = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0,
                                       LR_DEFAULTSIZE | LR_DEFAULTSIZE);
-    if (appIcon) {
+    {
+        HICON big = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 128, 128,
+                                      LR_DEFAULTCOLOR);
+        if (big) {
+            Gdiplus::Bitmap* b = Gdiplus::Bitmap::FromHICON(big);
+            if (b) g_logo = b;
+            DestroyIcon(big);
+        }
+    }
+    if (!g_logo && appIcon) {
         Gdiplus::Bitmap* b = Gdiplus::Bitmap::FromHICON(appIcon);
         if (b) g_logo = b;
     }
@@ -2044,6 +2574,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
                                 rc.right - rc.left, rc.bottom - rc.top,
                                 nullptr, nullptr, hInst, nullptr);
     if (!hwnd) return 1;
+
+    // Win11 圆角（失败无副作用）
+    ApplyWindowStyle(hwnd);
 
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
@@ -2084,6 +2617,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     delete g_fBody; delete g_fSmall; delete g_fTiny; delete g_fBold;
     delete g_fTitle; delete g_fUrl; delete g_fIcon; delete g_fIconBig;
     delete g_logo;
+    delete g_bgImage;
     if (g_hUiFont) DeleteObject(g_hUiFont);
     if (g_hUiFontSm) DeleteObject(g_hUiFontSm);
     if (g_brPage) DeleteObject(g_brPage);
@@ -2093,3 +2627,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     if (once) CloseHandle(once);
     return 0;
 }
+
+
+
+
+
