@@ -1,0 +1,6 @@
+#include <windows.h>
+#include "version.rc"
+
+1 RT_MANIFEST "cli.manifest"
+
+1 ICON "app.ico"

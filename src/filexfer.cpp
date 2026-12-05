@@ -28,7 +28,31 @@
 // ============================================================
 //  服务端
 // ============================================================
+static bool parse_port_arg(const std::string& s, int& port) {
+    u64 v = 0;
+    if (!parse_u64(s, v) || v < 1 || v > 65535) return false;
+    port = (int)v;
+    return true;
+}
+
 static bool make_listen(int port, SOCKET& out) {
+    // 先用独占 IPv4 绑定探测端口：Windows 的 IPv6 双栈绑定对“端口已被占用”
+    // 不可靠，不探测的话两个进程可能同时监听同一端口（一个 IPv6、一个 IPv4）。
+    SOCKET probe = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (probe == INVALID_SOCKET) return false;
+    {
+        int ex = 1;
+        setsockopt(probe, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&ex, sizeof(ex));
+        sockaddr_in pa;
+        memset(&pa, 0, sizeof(pa));
+        pa.sin_family = AF_INET;
+        pa.sin_addr.s_addr = INADDR_ANY;
+        pa.sin_port = htons((u_short)port);
+        bool free4 = (bind(probe, (sockaddr*)&pa, sizeof(pa)) == 0);
+        closesocket(probe);
+        if (!free4) return false;
+    }
+
     SOCKET ls = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
     if (ls != INVALID_SOCKET) {
         int no = 0;
@@ -42,12 +66,15 @@ static bool make_listen(int port, SOCKET& out) {
             out = ls;
             return true;
         }
+        int err = WSAGetLastError();
         closesocket(ls);
+        if (err == WSAEADDRINUSE || err == WSAEACCES) return false;   // IPv6 端口被占用
     }
+
     SOCKET l4 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (l4 == INVALID_SOCKET) return false;
-    int yes = 1;
-    setsockopt(l4, SOL_SOCKET, SO_REUSEADDR, (const char*)&yes, sizeof(yes));
+    int ex = 1;
+    setsockopt(l4, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&ex, sizeof(ex));
     sockaddr_in a;
     memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET;
@@ -77,6 +104,7 @@ static void handle_client(SOCKET cs, const std::vector<ShareFile>& idx) {
         if (!c.readLine(line)) break;
         if (line.empty()) continue;
         auto t = split_sp(line);
+        if (t.empty()) continue;              // 只有空格/制表符的行
         const std::string& cmd = t[0];
 
         if (cmd == "QUIT") break;
@@ -105,7 +133,7 @@ static void handle_client(SOCKET cs, const std::vector<ShareFile>& idx) {
             u64 total = sf->size;
             if (offset > total) { if (!c.writeLine("ERR offset beyond size")) break; continue; }
 
-            FILE* f = _wfopen(sf->src.wstring().c_str(), L"rb");
+            FILE* f = fx_fopen(sf->src, L"rb");
             if (!f) { if (!c.writeLine("ERR open failed")) break; continue; }
             _fseeki64(f, (__int64)offset, SEEK_SET);
             if (!c.writeLine("OK " + std::to_string(total))) { fclose(f); break; }
@@ -153,11 +181,25 @@ static void handle_client(SOCKET cs, const std::vector<ShareFile>& idx) {
     c.close();
 }
 
+struct CliConnArg {
+    SOCKET s;
+    const std::vector<ShareFile>* idx;
+    std::string peer;
+};
+
+static DWORD WINAPI cli_conn_proc(LPVOID p) {
+    CliConnArg* a = (CliConnArg*)p;
+    handle_client(a->s, *a->idx);
+    printf("[server] 客户端断开：%s\n", a->peer.c_str());
+    delete a;
+    return 0;
+}
+
 static int cmd_serve(const std::vector<ShareItem>& items, int port) {
     std::vector<ShareFile> index;
     build_share_index(items, index);
     if (index.empty()) {
-        fprintf(stderr, "错误：分享内容里没有可发送的文件\n");
+        fprintf(stderr, "错误：分享内容里没有可发送的文件（路径不存在、没有权限或路径过长）\n");
         return 1;
     }
 
@@ -176,9 +218,14 @@ static int cmd_serve(const std::vector<ShareItem>& items, int port) {
     printf(" 分享内容 : %zu 项，共 %zu 个文件，合计 %s\n",
            items.size(), index.size(), human_size(totalBytes).c_str());
     for (const auto& it : items) {
-        printf("   [%s] %ls\n", it.isDir ? "目录" : "文件",
-               fs::absolute(it.path).wstring().c_str());
+        printf("   [%s] %s\n", it.isDir ? "目录" : "文件",
+               w_to_u8(fs::absolute(it.path).wstring()).c_str());
     }
+    printf("==============================================\n");
+    printf(" 本机可用地址（客户端 --host 填这些）：\n");
+    std::vector<NetAddr> addrs = local_addresses();
+    if (addrs.empty()) printf("   （没有检测到可用地址）\n");
+    for (const auto& a : addrs) printf("   %s:%d\n", a.ip.c_str(), port);
     printf("==============================================\n");
     printf(" 客户端命令示例：\n");
     printf("   filexfer.exe list --host <服务器IP> --port %d\n", port);
@@ -191,75 +238,139 @@ static int cmd_serve(const std::vector<ShareItem>& items, int port) {
         int sl = sizeof(ss);
         SOCKET cs = accept(ls, (sockaddr*)&ss, &sl);
         if (cs == INVALID_SOCKET) continue;
+        set_io_timeout(cs, 30000);
 
         char host[NI_MAXHOST] = { 0 };
         getnameinfo((sockaddr*)&ss, sl, host, sizeof(host), nullptr, 0, NI_NUMERICHOST);
         printf("[server] 客户端接入：%s\n", host);
 
-        handle_client(cs, index);
-        printf("[server] 客户端断开\n");
+        CliConnArg* arg = new CliConnArg();
+        arg->s = cs;
+        arg->idx = &index;
+        arg->peer = host;
+        HANDLE h = CreateThread(nullptr, 0, cli_conn_proc, arg, 0, nullptr);
+        if (h) CloseHandle(h);
+        else { closesocket(cs); delete arg; }
     }
 }
-
 // ============================================================
 //  客户端
 // ============================================================
 static bool pull_one(const std::string& host, int port, Conn& c,
                      const Entry& e, const fs::path& outdir, bool verify) {
-    fs::path dest = outdir / u8_to_path(e.rel);
+    fs::path dest;
+    if (!safe_join(outdir, e.rel, dest)) {
+        fprintf(stderr, "  [失败] 服务端返回了非法路径：%s\n", e.rel.c_str());
+        return false;
+    }
     fs::path part = dest;
     part += L".part";
 
     std::error_code ec;
-    fs::create_directories(dest.parent_path(), ec);
+    fs::path parent = dest.parent_path();
+    if (!parent.empty() && !fx_mkdirs(parent)) {
+        fprintf(stderr, "  [失败] 无法创建目录 %s\n", w_to_u8(parent.wstring()).c_str());
+        return false;
+    }
 
     u64 have = 0;
-    if (fs::exists(part, ec)) {
-        have = (u64)fs::file_size(part, ec);
-        if (ec || have > e.size) { fs::remove(part, ec); have = 0; }
-    }
-    if (have == e.size && fs::exists(part, ec)) {
-        fs::rename(part, dest, ec);
-        printf("  [跳过] %s（已完整下载）\n", e.rel.c_str());
-        return true;
-    }
-    if (fs::exists(dest, ec) && !fs::exists(part, ec)) {
-        u64 dsz = (u64)fs::file_size(dest, ec);
-        if (!ec && dsz == e.size) {
-            printf("  [跳过] %s（目标已存在且大小一致）\n", e.rel.c_str());
-            return true;
+    bool partExists = fx_exists(part);
+    if (partExists) {
+        u64 psz = 0;
+        if (!fx_size(part, psz) || psz > e.size) {
+            fx_remove(part);
+            partExists = false;
+        } else {
+            have = psz;
         }
     }
+
+    // .part 已完整：只有“不校验”时才直接跳过；要求校验则必须真的校验
+    if (partExists && have == e.size) {
+        if (!verify) {
+            if (fx_rename(part, dest, ec)) {
+                printf("  [跳过] %s（已完整下载）\n", e.rel.c_str());
+                return true;
+            }
+            fx_remove(part);
+            partExists = false;
+            have = 0;
+        } else {
+            std::string local, remote;
+            if (!sha256_file(part, local)) {
+                fprintf(stderr, "  [警告] 无法读取本地 .part 做校验，将重新下载\n");
+                fx_remove(part);
+                partExists = false;
+                have = 0;
+            } else if (!fetch_hash(c, e.rel, remote)) {
+                fprintf(stderr, "  [失败] 无法获取服务器哈希，无法校验已有文件\n");
+                return false;
+            } else if (local == remote) {
+                if (fx_rename(part, dest, ec)) {
+                    printf("  [跳过] %s（已完整下载且校验通过）\n", e.rel.c_str());
+                    return true;
+                }
+                fprintf(stderr, "  [失败] 无法重命名 %s\n", w_to_u8(part.wstring()).c_str());
+                return false;
+            } else {
+                printf("  [校验失败] 已有 .part 与服务器不一致，重新下载\n");
+                fx_remove(part);
+                partExists = false;
+                have = 0;
+            }
+        }
+    }
+
+    // 目标文件已存在且要求校验：哈希一致才算完成，否则重新下载
+    if (verify && fx_exists(dest)) {
+        u64 dsz = 0;
+        if (fx_size(dest, dsz) && dsz == e.size) {
+            std::string local, remote;
+            if (sha256_file(dest, local) && fetch_hash(c, e.rel, remote) && local == remote) {
+                printf("  [跳过] %s（目标已存在且校验通过）\n", e.rel.c_str());
+                return true;
+            }
+            printf("  [校验失败] 目标文件已损坏，重新下载：%s\n", e.rel.c_str());
+        }
+    }
+
+    if (!partExists) have = 0;
 
     for (int attempt = 1; attempt <= 3; ++attempt) {
         if (attempt > 1) {
             printf("  [重连] 第 %d 次尝试...\n", attempt);
             c.close();
             c.s = connect_to(host, port);
-            if (c.s == INVALID_SOCKET || !do_handshake(c)) { Sleep(1000); continue; }
-            if (fs::exists(part, ec)) have = (u64)fs::file_size(part, ec);
-            if (ec) have = 0;
+            if (c.s == INVALID_SOCKET || !do_handshake(c)) { Sleep(500); continue; }
+            u64 psz = 0;
+            have = fx_size(part, psz) ? psz : 0;
         }
 
-        if (!c.writeLine("GET " + pct_encode(e.rel) + " " + std::to_string(have))) return false;
+        if (!c.writeLine("GET " + pct_encode(e.rel) + " " + std::to_string(have))) {
+            c.close();
+            Sleep(300);
+            continue;
+        }
 
         std::string line;
-        if (!c.readLine(line)) { Sleep(500); continue; }
+        if (!c.readLine(line)) { c.close(); Sleep(500); continue; }
         auto t = split_sp(line);
         if (t.empty() || t[0] != "OK") {
             fprintf(stderr, "  [失败] %s：服务器返回 %s\n", e.rel.c_str(), line.c_str());
             return false;
         }
         u64 total = 0;
-        if (t.size() < 2 || !parse_u64(t[1], total)) return false;
+        if (t.size() < 2 || !parse_u64(t[1], total)) { c.close(); continue; }
         if (total != e.size) {
             fprintf(stderr, "  [失败] %s：服务器文件大小变化\n", e.rel.c_str());
-            return false;
+            c.close();
+            continue;
         }
 
-        FILE* f = _wfopen(part.wstring().c_str(), L"ab");
+        FILE* f = fx_fopen(part, L"ab");
         if (!f) {
-            fprintf(stderr, "  [失败] 无法写入 %ls\n", part.wstring().c_str());
+            fprintf(stderr, "  [失败] 无法写入 %s\n", w_to_u8(part.wstring()).c_str());
+            c.close();
             return false;
         }
 
@@ -296,44 +407,53 @@ static bool pull_one(const std::string& host, int port, Conn& c,
         }
         fclose(f);
 
-        if (ok) {
-            double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            if (secs < 0.001) secs = 0.001;
-            double avg = (double)(done - have) / secs;
-            printf("\r    100.0%%  %s / %s  平均 %s/s                \n",
-                   human_size(done).c_str(), human_size(total).c_str(),
-                   human_size((u64)avg).c_str());
+        if (!ok) {
+            printf("\n  [中断] %s（已写入 %s，下次自动续传）\n",
+                   e.rel.c_str(), human_size(done).c_str());
+            c.close();
+            Sleep(500);
+            continue;
+        }
 
-            fs::rename(part, dest, ec);
-            if (ec) {
-                fprintf(stderr, "  [失败] 无法重命名 %ls：%s\n",
-                        part.wstring().c_str(), ec.message().c_str());
+        double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (secs < 0.001) secs = 0.001;
+        double avg = (double)(done - have) / secs;
+        printf("\r    100.0%%  %s / %s  平均 %s/s                \n",
+               human_size(done).c_str(), human_size(total).c_str(),
+               human_size((u64)avg).c_str());
+
+        if (verify) {
+            std::string local, remote;
+            if (!sha256_file(part, local)) {
+                fprintf(stderr, "  [失败] 无法读取下载文件做校验\n");
+                c.close();
                 return false;
             }
-
-            if (verify) {
-                std::string local, remote;
-                if (!fetch_hash(c, e.rel, remote)) {
-                    fprintf(stderr, "  [警告] 无法获取服务器哈希，跳过校验\n");
-                } else if (!sha256_file(dest, local)) {
-                    fprintf(stderr, "  [警告] 无法读取本地文件做校验\n");
-                } else if (local != remote) {
-                    fprintf(stderr, "  [校验失败] %s\n    本地 %s\n    远端 %s\n",
-                            e.rel.c_str(), local.c_str(), remote.c_str());
-                    return false;
-                } else {
-                    printf("  [校验通过] SHA-256 = %s\n", local.c_str());
-                }
+            if (!fetch_hash(c, e.rel, remote)) {
+                fprintf(stderr, "  [失败] 无法获取服务器哈希\n");
+                c.close();
+                return false;
             }
-            return true;
+            if (local != remote) {
+                fprintf(stderr, "  [校验失败] %s\n    本地 %s\n    远端 %s\n",
+                        e.rel.c_str(), local.c_str(), remote.c_str());
+                fx_remove(part);
+                c.close();
+                return false;
+            }
+            printf("  [校验通过] SHA-256 = %s\n", local.c_str());
         }
-        printf("\n  [中断] %s（已写入 %s，下次自动续传）\n",
-               e.rel.c_str(), human_size(done).c_str());
-        Sleep(500);
+
+        if (!fx_rename(part, dest, ec)) {
+            fprintf(stderr, "  [失败] 无法重命名 %s\n", w_to_u8(part.wstring()).c_str());
+            c.close();
+            return false;
+        }
+        return true;
     }
+    c.close();
     return false;
 }
-
 static void print_usage() {
     printf(
         "filexfer —— 大文件点对点传输（Tailscale / 局域网 / IPv6）\n"
@@ -415,10 +535,12 @@ static int cmd_pull(const std::string& host, int port, const std::string& only_f
         }
     }
 
-    std::error_code ec;
-    fs::create_directories(outdir, ec);
+    if (!fx_mkdirs(outdir)) {
+        fprintf(stderr, "错误：无法创建保存目录 %s\n", w_to_u8(outdir.wstring()).c_str());
+        return 1;
+    }
 
-    printf("目标目录：%ls\n", fs::absolute(outdir).wstring().c_str());
+    printf("目标目录：%s\n", w_to_u8(fs::absolute(outdir).wstring()).c_str());
     printf("待传输 %zu 个文件\n\n", todo.size());
 
     size_t okcnt = 0, failcnt = 0;
@@ -501,7 +623,11 @@ int main(int argc0, char** argv0) {
             }
             std::string portstr;
             int port = kDefaultPort;
-            if (get_opt("--port", portstr)) port = atoi(portstr.c_str());
+            if (get_opt("--port", portstr) && !parse_port_arg(portstr, port)) {
+                fprintf(stderr, "错误：--port 必须是 1-65535 之间的数字\n");
+                WSACleanup();
+                return 1;
+            }
             rc = cmd_serve(items, port);
 
         } else if (mode == "list") {
@@ -512,7 +638,11 @@ int main(int argc0, char** argv0) {
                 return 1;
             }
             int port = kDefaultPort;
-            if (get_opt("--port", portstr)) port = atoi(portstr.c_str());
+            if (get_opt("--port", portstr) && !parse_port_arg(portstr, port)) {
+                fprintf(stderr, "错误：--port 必须是 1-65535 之间的数字\n");
+                WSACleanup();
+                return 1;
+            }
             rc = cmd_list(host, port);
 
         } else if (mode == "pull") {
@@ -523,7 +653,11 @@ int main(int argc0, char** argv0) {
                 return 1;
             }
             int port = kDefaultPort;
-            if (get_opt("--port", portstr)) port = atoi(portstr.c_str());
+            if (get_opt("--port", portstr) && !parse_port_arg(portstr, port)) {
+                fprintf(stderr, "错误：--port 必须是 1-65535 之间的数字\n");
+                WSACleanup();
+                return 1;
+            }
 
             bool all = false, verify = false;
             for (int i = 2; i < argc; ++i) {

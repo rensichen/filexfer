@@ -49,11 +49,14 @@ echo [1/3] compiling resources ...
 pushd "%SRC%"
 "%MINGWSHORT%\bin\windres.exe" app.rc -O coff -o "%BIN%\app.res"
 if errorlevel 1 goto res_failed
+"%MINGWSHORT%\bin\windres.exe" cli.rc -O coff -o "%BIN%\cli.res"
+if errorlevel 1 goto res_failed
 popd
 
 echo [2/3] building CLI  (bin\filexfer.exe) ...
 "%MINGW%\bin\g++.exe" -std=c++17 -O2 -s -finput-charset=UTF-8 -fexec-charset=UTF-8 ^
     -Wall -Wextra -static -o "%BIN%\filexfer.exe" "%SRC%\filexfer.cpp" ^
+    "%BIN%\cli.res" ^
     -lws2_32 -liphlpapi
 if errorlevel 1 goto cli_failed
 

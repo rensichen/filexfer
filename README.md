@@ -1,9 +1,9 @@
-# filexfer · 大文件互传
+# filexfer · 大文件互传（v1.1.2）
 
 在 **Tailscale / 局域网 / 原生 IPv6** 环境下和朋友互传几十 GB 的游戏、视频。
 
 > **直接下载（免编译）**：<https://github.com/rensichen/filexfer/releases/latest>
-> 里面有三个包：`filexfer-gui.exe`（图形界面）/ `filexfer.exe`（命令行）/ `filexfer-v1.1-bundle.zip`（打包好直接转发的）
+> 里面有三个包：`filexfer-gui.exe`（图形界面）/ `filexfer.exe`（命令行）/ `filexfer-v1.1.2-bundle.zip`（打包好直接转发的）
 
 两个程序，一份源码：
 
@@ -12,13 +12,30 @@
 | `bin\filexfer-gui.exe` | **普通用户**（包括完全不懂电脑的朋友） | 图形界面，双击就用 |
 | `bin\filexfer.exe` | 进阶用户 / 脚本 | 命令行 |
 
-## 〇、本次更新（v1.1）
+## 〇、本次更新（v1.1.2）
+
+这一版在修复缺陷之外，还把界面按浅色现代风格**整体重做**了一遍：把 `--verify` 的语义、接收端路径安全和 HTTP 细节补齐，修了命令行的一批问题，另外新增了**浏览器打包下载**（支持 ZIP64）和接收列表的**「整个分享」快捷勾选**。
+
+| 修复 | 说明 |
+|------|------|
+| **`--verify` 真正校验** | 目标文件或 `.part` 已存在时不再无脑跳过：勾了校验（或加 `--verify`）就必须 SHA-256 一致才算完成，不一致会重新下载；GUI 里校验失败显示「失败」，不再计入成功 |
+| **路径安全** | 服务端仍用「分享索引白名单」防止路径穿越；客户端接收时会校验服务端返回的相对路径（拒绝 `..`、绝对路径、盘符），不会写到保存目录之外 |
+| **HTTP 细节修正** | `HEAD` 只回头不带 body；`POST` / `PUT` 等不支持的 HTTP 方法回 `405`；不可满足的 `Range` 回 `416`；多段 `Range` 忽略并回全量；响应带 `Date`；下载文件名取 basename |
+| **浏览器打包下载** | 网页索引页改为按文件夹分组；顶部「下载全部（ZIP）」把整个分享打成一个 ZIP，每个顶层文件夹卡片右侧「打包下载」只打包该文件夹（保留子目录结构）；ZIP 支持超过 4GB（ZIP64），推荐用 Bandizip / 7-Zip 等现代解压工具打开 |
+| **整个分享快捷勾选** | GUI 接收列表顶部新增 `[整个分享] 全部文件（N 个文件）` 一行，勾选它等于一次选中全部文件；下面仍然可以按文件夹或单个文件勾选 |
+| **服务端线程模型** | GUI 每个连接一个线程，最多 128 并发，15 秒收不到数据就断开；CLI 也改为每个连接一个线程（无并发上限），一个空闲连接不会再卡死整个服务 |
+| **GUI 修复** | 接收面板新增「取消」按钮；从托盘退出会先取消下载并等下载线程结束；连接失败时弹窗并在状态栏提示；停止分享后「复制地址」不会再复制旧地址；IPv6 历史地址按 `[ip]:port` 保存，可直接重连；高 DPI / 小屏自动整体缩放，避免窗口超出屏幕；第二次运行 `filexfer-gui.exe --serve ...` 会把参数转发给已运行实例 |
+| **CLI 修复** | `--port` 严格限制 1–65535；`serve` 启动时打印本机可用地址；支持超过 260 字符的长路径；中文路径打印不再截断；越界的 `GET` 偏移量直接拒绝；多个 `--dir` 有同名文件时自动改名为 `xxx (2).txt` |
+| **构建** | 支持把 64 位 MinGW-w64 解压到 `toolchain\mingw64`，`build.bat` 会优先使用（本仓库用 WinLibs GCC 16.2.0 MSVCRT x86_64 验证）；CLI / GUI 各编一份资源，两个 exe 都带 manifest 和 1.1.2.0 版本信息 |
+| **界面重做** | 浅色现代风格：分段式「发送 / 接收」切换、统一圆角的按钮/输入框/列表、浅灰表头与斑马纹、空状态图标提示、进度条与状态文字分层、右下角版本号；高 DPI / 小屏自动整体缩放 |
+
+### 上个版本的主要改进
 
 | 改进 | 说明 |
 |------|------|
-| **地址一键切换** | 分享状态卡片里新增「地址」按钮，可在 **自动 / 内网穿透(Tailscale) / 局域网 / IPv6** 之间切换，切换后地址立刻生效，不用重开分享 |
+| **地址一键切换** | 分享状态卡片里新增「分享地址」按钮，可在 **自动 / 内网穿透(Tailscale) / 局域网 / IPv6** 之间切换，切换后地址立刻生效，不用重开分享 |
 | **IP 识别修正** | 改用 `GetAdaptersAddresses` 按网卡枚举，自动跳过 VMware / VirtualBox / Hyper-V / WSL / Clash 等虚拟网卡，按「内网穿透 → 局域网 → IPv6 → 公网」排序；日志里会列出所有可用地址 |
-| **整个文件夹下载** | 接收列表顶部会列出 `[文件夹] xxx`，勾一下就是整夹下载（自动保留子目录结构）；下面仍然可以只勾单个文件 |
+| **整个文件夹下载** | 接收列表里会列出 `[文件夹] xxx`，勾一下就是整夹下载（自动保留子目录结构）；文件行仍然可以单独勾选 |
 | **实时速度/进度** | 状态栏实时显示：第几个文件 · 整体百分比 · 已下/总大小 · 当前速度 · 剩余时间，进度条走的是**整批**进度 |
 | **记住对方地址** | 连过的地址自动存起来（去重、最近优先），点「历史」直接选，不用每次手打 |
 | **自定义背景** | 右上角「外观」→ 选择背景图片，自动做模糊处理；也可清除或恢复默认柔和光斑背景 |
@@ -32,7 +49,7 @@
 发送方跑服务端，接收方有**两种方式**：
 
 - **用浏览器**：什么都不用装，把地址发过去，对方打开网页点下载
-- **用图形客户端**：同一个 exe 的「接收」模式，支持断点续传 + SHA-256 校验
+- **用图形客户端**：同一个 exe 的「接收文件」模式，支持断点续传 + SHA-256 校验
 
 关闭窗口不会退出程序，而是收进系统托盘继续后台分享 / 下载；双击托盘图标即可恢复。
 
@@ -48,9 +65,10 @@
 ![发送界面](docs/send.png)
 
 1. 双击 `filexfer-gui.exe`
-2. 点「浏览...」选中要分享的文件夹（可以是整个游戏目录，会递归分享）
+2. 点「添加文件夹」选中要分享的文件夹（可以是整个游戏目录，会递归分享）；
+   只想发单个文件就点「添加文件」，按住 Ctrl 可以多选，文件夹和文件可以混着加
 3. 点「开始分享」
-4. 点「复制浏览器地址」，把复制到的地址发给朋友
+4. 点「复制地址」，把复制到的地址发给朋友
 
 窗口会用**蓝色大字**显示地址，形如：
 
@@ -60,27 +78,42 @@ http://100.95.140.120:7801
 
 这个 `100.95.140.120` 就是你的 Tailscale IP，程序会自动识别。
 
+地址旁的「分享地址」按钮上显示当前模式（自动 / 内网穿透 / 局域网 / IPv6），点开可在几种地址之间切换，切换后立刻生效，不用重开分享。
+
 ### 接收方 A：用浏览器（零安装，最省事）
 
-把上面那个地址粘贴到浏览器地址栏，回车即可。页面会列出所有文件（含子目录），点文件名下载。
+把上面那个地址粘贴到浏览器地址栏，回车即可。页面会**按文件夹分组**列出文件：根目录的文件在最上面，每个顶层文件夹单独一张卡片，点文件名下载。
 
-服务器支持 `Range`，所以**下载中断后重新点同一个文件，浏览器会接着下**。
+想一次拿整包，用页面上的打包下载：
+
+- 顶部「**下载全部（ZIP）**」：把整个分享打成一个 ZIP
+- 每个文件夹卡片右侧「**打包下载**」：只打包这个顶层文件夹，ZIP 里保留子目录结构
+
+> ZIP 只是打包（不压缩），**支持超过 4GB**（自动使用 ZIP64，推荐用 Bandizip / 7-Zip 等现代解压工具打开）；ZIP 不支持断点续传，特别大的包仍建议直接用下面的图形客户端接收（客户端本身没有大小限制）。
+>
+> 浏览器方式只有 **GUI 版**提供；命令行 `serve` 只提供私有协议，不支持 HTTP。
+
+单个文件下载支持 `Range`，所以**下载中断后重新点同一个文件，浏览器会接着下**。
 
 ### 接收方 B：用图形客户端（大文件更稳）
 
 ![接收界面](docs/recv.png)
 
 1. 双击 `filexfer-gui.exe`
-2. 点上面「我要接收文件」
+2. 点上面「接收文件」
 3. 在「对方地址」里粘贴同一个地址（`http://` 开头也行，程序会自动解析）；
-   连过的地址会记住，点右边「历史」直接选
+   连过的地址会记住（含 IPv6，按 `[ip]:port` 保存），点右边「历史」直接选
 4. 点「连接」，列表会显示对方的所有文件
-5. 勾选要的东西：勾 `[文件夹] xxx` = 整个文件夹一起下载（保留子目录结构），
-   也可以只勾里面的单个文件
-6. 点「下载选中文件」
-7. 想确保文件没传坏，勾上「下载后校验 SHA-256」
+5. 勾选要的东西：
+   - 最上面一行 `[整个分享] 全部文件（N 个文件）` = 一次选中对方分享的全部文件
+   - 勾 `[文件夹] xxx` = 整个文件夹一起下载（保留子目录结构）
+   - 也可以只勾下面的单个文件
+6. 点「下载选中」
+7. 想确保文件没传坏，勾上「下载后校验 SHA-256」；校验不通过的文件会显示「失败」，不会算成功
 
 下载中状态栏会实时显示「第几个 / 整体百分比 / 已下·总大小 / 速度 / 剩余时间」。
+不想下了就点旁边的「取消」：会停掉后面的文件，已下载的部分留在 `.part`，下次接着传。
+连接失败（连不上、握手失败等）会弹窗提示，原因同时写进状态栏和日志。
 
 下载中的文件写成 `xxx.part`，**中途断网/关程序后重新下载会自动续传**。只有全部字节都收到才会重命名为正式文件。
 
@@ -88,21 +121,41 @@ http://100.95.140.120:7801
 
 ## 二、编译
 
-双击 `build.bat`，会依次编译资源和两个 exe。
+双击 `build.bat` 即可，它会先编译两份资源（`app.rc` / `cli.rc`），再编译两个 exe。CLI 和 GUI 都带 manifest 与 `1.1.2.0` 版本信息，右键属性里能看到。
 
-手动等价命令：
+`build.bat` 按下面的顺序找 64 位 MinGW-w64：
+
+1. `toolchain\mingw64` —— **推荐**：把 64 位 MinGW-w64 解压到这个目录即可，不用安装、也不污染系统（本仓库用 WinLibs GCC 16.2.0 MSVCRT x86_64 验证过；`toolchain/` 已在 `.gitignore` 里，不会入库）
+2. `C:\Program Files (x86)\Dev-Cpp\MinGW64`
+3. `%MINGW_ROOT%`（环境变量手动指定）
+
+一个都找不到时会直接报错退出。
+
+手动等价命令（在 cmd 里执行；在仓库根目录运行，假设用的是 `toolchain\mingw64`）：
 
 ```bat
-set "PATH=C:\Program Files (x86)\Dev-Cpp\MinGW64\bin;%PATH%"
+set "PATH=%CD%\toolchain\mingw64\bin;%PATH%"
+set "TMP=%CD%\.build-tmp"
+if not exist "%TMP%" mkdir "%TMP%"
+set "TEMP=%TMP%"
+if not exist bin mkdir bin
 cd src
-"C:\PROGRA~2\Dev-Cpp\MinGW64\bin\windres.exe" --use-temp-file app.rc -O coff -o ..\bin\app.res
+windres.exe app.rc -O coff -o ..\bin\app.res
+windres.exe cli.rc -O coff -o ..\bin\cli.res
 cd ..
-"C:\Program Files (x86)\Dev-Cpp\MinGW64\bin\g++.exe" -std=c++17 -O2 -static ^
-    -o bin\filexfer.exe src\filexfer.cpp -lws2_32
-"C:\Program Files (x86)\Dev-Cpp\MinGW64\bin\g++.exe" -std=c++17 -O2 -DUNICODE -D_UNICODE ^
-    -municode -mwindows -static -o bin\filexfer-gui.exe src\gui.cpp bin\app.res ^
-    -lws2_32 -lcomctl32 -lshell32 -lole32 -lgdi32 -luser32
+
+g++.exe -std=c++17 -O2 -s -finput-charset=UTF-8 -fexec-charset=UTF-8 ^
+    -Wall -Wextra -static -o bin\filexfer.exe src\filexfer.cpp bin\cli.res ^
+    -lws2_32 -liphlpapi
+
+g++.exe -std=c++17 -O2 -s -finput-charset=UTF-8 -fexec-charset=UTF-8 ^
+    -DUNICODE -D_UNICODE -municode -mwindows -Wall -Wextra -static ^
+    -o bin\filexfer-gui.exe src\gui.cpp bin\app.res ^
+    -lws2_32 -liphlpapi -lcomctl32 -lshell32 -lole32 -lgdi32 -lgdiplus ^
+    -lcomdlg32 -luser32 -ldwmapi -lmsimg32
 ```
+
+CLI 必须链接 `cli.res` 和 `-lws2_32 -liphlpapi`；GUI 必须链接 `app.res` 以及 `-lcomctl32 -lgdiplus -lcomdlg32 -ldwmapi -lmsimg32` 等窗口/图形相关的库，少一个都会链接失败。
 
 ### 编译环境里踩过的三个坑
 
@@ -110,7 +163,7 @@ cd ..
    不加 MinGW 的 `bin` 到 PATH，会以退出码 `-1073741515`（`STATUS_DLL_NOT_FOUND`）直接死掉，没有任何错误信息。`build.bat` 已经处理。
 
 2. **`windres.exe` 路径带空格会崩**
-   windres 拼预处理命令行时不给路径加引号，`C:\Program Files (x86)\...` 会被截断成 `C:\Program`。解决办法是用 **8.3 短路径** `C:\PROGRA~2\Dev-Cpp\MinGW64\bin\windres.exe`，`build.bat` 里用 `%%~sI` 自动取短路径。
+   windres 拼预处理命令行时不给路径加引号，`C:\Program Files (x86)\...` 会被截断成 `C:\Program`。`build.bat` 里用 `%%~sI` 自动取 8.3 短路径；用 `toolchain\mingw64`（路径里没有空格）就不会遇到。
 
 3. **`wWinMain` 需要 `-municode`**
    否则链接器找 `WinMain` 会报 undefined reference。
@@ -122,7 +175,7 @@ cd ..
 ## 三、命令行版
 
 ```powershell
-# 服务端：把目录分享出去
+# 服务端：把目录分享出去（--dir 可以给多个，也可以和 --file 混用）
 .\filexfer.exe serve --dir "D:\Games" --port 7801
 
 # 客户端
@@ -131,7 +184,14 @@ cd ..
 .\filexfer.exe pull --host 100.95.140.120 --port 7801 --file "Game/setup.exe" --out D:\Download
 ```
 
-命令行版和图形界面的**服务端是同一个协议**，可以交叉使用：图形界面当服务端，命令行当客户端，反之亦然。
+- `serve` 启动后会打印端口、文件数和**本机可用地址**，客户端 `--host` 直接抄一个
+- **CLI 的 `serve` 只提供私有传输协议，不提供 HTTP**；要用浏览器下载，得用 GUI 版开分享
+- CLI 和 GUI 的服务端是**同一个协议**，可以交叉使用：GUI 当服务端、CLI 当客户端，反之亦然
+- 多个 `--dir` / `--file` 里有同名文件时，会自动改名 `xxx (2).txt`，和 GUI 一致
+- `--verify` 不是「看到文件在就跳过」：`.part` 或目标文件已存在时也会真正比对 SHA-256，不一致就重新下载或报失败
+- `--port` 只接受 1–65535，写错会直接报错退出
+- 支持超过 260 字符的长路径；中文文件名在控制台里能正常显示
+- 服务端每个连接一个线程，一个空闲连接不会卡住整个服务（30 秒没有数据会断开）
 
 ---
 
@@ -157,7 +217,8 @@ const ShareFile* sf = find_share_file(idx, rel);
 if (!sf) return "ERR no such file";
 ```
 
-好处是**路径穿越天然不可能**——只能读到索引里登记过的文件，客户端传什么花招都查不到别的路径，比原来的 `safe_join` 更彻底。
+好处是**路径穿越天然不可能**——只能读到索引里登记过的文件，客户端传什么花招都查不到别的路径。HTTP 下载也走同一份索引（`ShareLookup`）。
+
 ## 四、传输协议（v1）
 
 纯文本命令行 + 原始二进制块，CRLF 结尾。文件名用百分号编码（UTF-8），避免空格/中文/换行破坏解析。
@@ -176,14 +237,20 @@ S -> C : OK <sha256_hex>
 C -> S : QUIT
 ```
 
-同一个端口同时提供 **HTTP**（浏览器访问）和上面的协议：服务端读第一行，`GET `/`HEAD ` 开头的走 HTTP，`HELLO` 开头的走协议。
+**GUI 版**在同一个端口同时提供 **HTTP**（浏览器访问）和上面的私有协议：服务端读第一行，`HELLO` 开头的走私有协议，`GET `/`HEAD ` 开头的走 HTTP，`POST` / `PUT` 等不支持的 HTTP 方法回 `405`。**CLI 的 `serve` 只提供私有协议，不提供 HTTP。**
 
-HTTP 端：
+HTTP 端（仅 GUI 版）：
 
-| 路径 | 说明 |
+| 路径 / 行为 | 说明 |
 |------|------|
-| `GET /` | 文件列表网页 |
-| `GET /dl?f=<encoded>` | 下载，支持 `Range`（206 Partial Content） |
+| `GET /` | 文件列表网页（按文件夹分组，带打包下载入口） |
+| `GET /dl?f=<encoded>` | 下载，支持单段 `Range`（206 Partial Content）；越界的 Range 回 `416`，多段 Range 忽略并回全量 |
+| `GET /zip[?d=<folder>]` | 打包下载：不带参数打包整个分享，带 `d` 只打包某个顶层文件夹（保留子目录结构）。ZIP 仅打包不压缩、不支持 `Range`；超过 4GB 时自动使用 ZIP64，推荐用 Bandizip / 7-Zip 等现代解压工具打开 |
+| `HEAD` | 只回响应头，不带 body |
+| `POST` / `PUT` | `405 Method Not Allowed`（带 `Allow: GET, HEAD`） |
+| 响应头 | 带 `Date`；下载文件名取 basename，写进 `Content-Disposition` |
+
+服务端连接模型：GUI / CLI 都是每个连接一个线程。GUI 最多 128 个并发连接（超出直接断开），15 秒收不到数据就断开；CLI 没有并发上限，30 秒没有数据会断开。HTTP 只有 GUI 版提供，CLI 的 `serve` 只跑私有协议。
 
 ---
 
@@ -197,6 +264,8 @@ HTTP 端：
 
 客户端还带 3 次自动重连：网络抖动断开后重新连接，从当前 `.part` 大小继续。
 
+勾选校验 / 加 `--verify` 时，续传完还要比对 SHA-256；`.part` 就算已经和源文件一样大，也要真比对过才会跳过，不一致会重新下载。
+
 ---
 
 ## 六、防火墙
@@ -204,7 +273,7 @@ HTTP 端：
 Windows 防火墙默认会拦入站连接。如果朋友连不上，用**管理员身份**跑一次：
 
 ```powershell
-netsh advfirewall firewall add rule name="filexfer" dir=in action=allow program="C:\Users\rensi\Desktop\远程传输\bin\filexfer-gui.exe" enable=yes
+netsh advfirewall firewall add rule name="filexfer" dir=in action=allow program="C:\path\to\filexfer-1.1.2\bin\filexfer-gui.exe" enable=yes
 ```
 
 或者第一次运行时 Windows 弹出「允许访问」对话框里勾上**专用网络**。
@@ -231,9 +300,10 @@ netsh advfirewall firewall add rule name="filexfer" dir=in action=allow program=
 
 ## 八、安全
 
-- 服务端对每个请求路径做三重检查：拒绝绝对路径、拒绝 `..`、拒绝盘符，最后用 `weakly_canonical` 校验规范化后的路径确实落在共享目录内，防路径穿越
+- 服务端按「分享索引白名单」工作：启动分享时把目录展开成一份索引，`LIST` / `GET` / `HASH` 和 HTTP 下载都只按索引查表，索引里没有的路径一律拒绝。客户端传什么都读不到分享内容之外的文件，防路径穿越是天然成立的
+- 客户端接收时会校验服务端返回的相对路径：拒绝 `..`、绝对路径、盘符和带冒号的路径段，规范化后必须落在你选的保存目录内。这样即使对方不是本程序，也写不到保存目录之外
 - 没有认证：任何能连上你 Tailscale IP 的人都能拉文件。Tailscale 本身是私有网络，风险可控；如需更强隔离，可以加共享密钥
-- 传输本身不加密（HTTP 明文），但**流量走的是 Tailscale 的 WireGuard 隧道**，链路已加密。如果通过局域网直连，则未加密
+- 传输本身不加密（HTTP / 私有协议都是明文），但**流量走的是 Tailscale 的 WireGuard 隧道**，链路已加密。如果通过局域网直连，则未加密
 
 ---
 
@@ -250,6 +320,7 @@ netsh advfirewall firewall add rule name="filexfer" dir=in action=allow program=
 - 列表去掉网格线，改成斑马纹（`#FFFFFF` / `#FAFBFC`），表头浅灰、行高 30px
 - 空列表会显示一句提示，不再是空白一片
 - Win11 上窗口自动圆角（`DWMWA_WINDOW_CORNER_PREFERENCE`），老系统失败不影响使用
+- 按桌面工作区自动整体缩放（最多缩到 60%）：高 DPI 或小屏幕下窗口不会超出屏幕，底部按钮也点得到
 
 ### 托盘
 
@@ -259,63 +330,78 @@ netsh advfirewall firewall add rule name="filexfer" dir=in action=allow program=
 |------|------|
 | 双击托盘图标 | 重新打开主窗口 |
 | 右键托盘图标 | 菜单：显示主界面 / 开始或停止分享 / 打开当前目录 / 退出 |
+| 菜单「退出 filexfer」 | 真正退出；若正在下载，会先取消下载并等下载线程结束 |
 | 首次收起 | 弹一条通知，说明程序还在后台 |
-| 再启动一次 exe | 不会开第二个窗口，而是把已有窗口唤到前台（单实例） |
+| 再启动一次 exe | 不会开第二个窗口，而是把已有窗口唤到前台（单实例）；带 `--serve` / `--port` 参数时会转发给已运行实例（带 `--serve` 会直接开始分享） |
 
 下载完成时如果窗口是收起的，会弹托盘通知告诉你成功/失败数量。
 
 资源管理器重启（`TaskbarCreated`）后会自动重新注册托盘图标。
+
 ## 九、已知限制
 
-- 服务端每个连接一个线程，没有并发上限控制
-- 没有共享密钥认证
-- 只比较文件大小，不检测传输期间源文件被修改
-- 图形界面不支持拖拽添加文件夹
-- 多文件串行传输，不并发
+- 服务端没有认证：任何能连上地址的人都能拉文件
+- 传输不加密：局域网 / 公网直连是明文；走 Tailscale 时有 WireGuard 隧道加密
+- GUI 服务端同时最多 128 个连接（超出直接断开），15 秒收不到数据会断开；CLI 服务端也是每连接一个线程，但**没有并发上限**
+- 多文件串行传输，不并发；一个客户端同一时间只下载一个文件
+- GUI 不支持拖拽添加文件夹 / 文件
+- CLI 的 `serve` 不支持 HTTP，浏览器下载只能用 GUI 版
+- 浏览器打包下载的 ZIP 不支持断点续传；特别大的包建议用客户端接收（客户端没有大小限制）
+- 不勾校验（或 CLI 不加 `--verify`）时，续传只按 `.part` 大小判断是否已经完整，不检测传输期间源文件被修改
 
 ---
 
 ## 十、目录结构
 
 ```
-远程传输/
-├── build.bat              # 一键编译（CLI + GUI）
+filexfer-1.1.2/
+├── build.bat              # 一键编译（先编资源，再编 CLI + GUI）
 ├── README.md
-├── 新手指南.docx           # 给同学看的完整图文教程（9 页）
+├── 新手指南.docx           # 给同学看的完整图文教程
 ├── 新手指南.pdf           # 同上，PDF 版，排版一致
 ├── 使用说明.txt            # 一页纸极简版
 ├── docs/
 │   ├── send.png
 │   └── recv.png
+├── toolchain/
+│   └── mingw64/           # 便携版 64 位 MinGW-w64（可选，不入库）
 ├── tools/
 │   ├── make_guide.py      # 生成《新手指南.docx》
-│   └── shot_recv.ps1      # 自动截图脚本
+│   ├── shot_*.ps1         # 自动截图脚本
+│   └── archive/           # 历史一次性补丁脚本（留档）
 ├── src/
-│   ├── core.h             # 共用：SHA-256、编码、协议、路径安全
+│   ├── core.h             # 共用：SHA-256、编码、协议、路径安全、分享索引
 │   ├── filexfer.cpp       # 命令行版
 │   ├── gui.cpp            # 图形界面版（GDI+ 自绘）
 │   ├── ui_theme.h         # 配色、圆角矩形、图标字体等绘制工具
-│   ├── app.rc             # 资源（图标 + 清单）
-│   ├── app.manifest       # 启用视觉样式 + DPI 感知
+│   ├── version.rc         # CLI / GUI 共用的 1.1.2.0 版本信息
+│   ├── app.rc             # GUI 资源（图标 + manifest + 版本信息）
+│   ├── cli.rc             # CLI 资源（图标 + manifest + 版本信息）
+│   ├── app.manifest       # GUI：启用视觉样式 + DPI 感知 + 长路径
+│   ├── cli.manifest       # CLI：长路径支持
 │   ├── app.ico
 │   └── make_icon.py       # 生成图标
 ├── bin/
 │   ├── filexfer.exe
 │   ├── filexfer-gui.exe
-│   └── app.res
+│   ├── app.res
+│   └── cli.res
 └── 分发/                   # 直接发给朋友的文件夹
     ├── filexfer-gui.exe
     ├── 使用说明.txt
     ├── 新手指南.docx
     ├── 新手指南.pdf
-    └── filexfer-发给同学.zip   # 上面几个文件打的包，4.9 MB
+    └── filexfer-发给同学.zip   # 上面几个文件打的包
 ```
 
 ---
 
 ## 十一、下一步可以做什么
 
-- [ ] 托盘常驻 + 开机自启
+- [ ] 开机自启（托盘常驻已经实现）
+- [ ] 访问口令 / 共享密钥（认证）
+- [ ] 传输加密（HTTPS 或自带加密）
+- [ ] CLI 的 `serve` 也提供浏览器页面
 - [ ] 加密压缩包直传（不落地中间文件）
 - [ ] 传输限速（避免占满带宽）
 - [ ] 多人同时下载的带宽分配

@@ -28,6 +28,15 @@ static const int    kDefaultPort = 7801;
 static const size_t kIoBufSize   = 1024 * 1024;
 static const size_t kSockBufSize = 64 * 1024;
 
+// ---------------- socket 超时 ----------------
+// 没有超时的话，一个只连不发的对端就能把线程永远挂住。
+inline bool set_io_timeout(SOCKET s, DWORD ms) {
+    DWORD t = ms;
+    if (setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&t, sizeof(t)) != 0) return false;
+    if (setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&t, sizeof(t)) != 0) return false;
+    return true;
+}
+
 // ---------------- SHA-256 ----------------
 struct SHA256 {
     uint32_t s[8];
@@ -119,6 +128,28 @@ inline std::string human_size(u64 n) {
     else        snprintf(b, sizeof(b), "%.2f %s", v, u[i]);
     return b;
 }
+
+// ---------------- CRC-32锛堟祻瑙堝櫒 ZIP 鎵撳寘涓嬭浇鐢級 ----------------
+inline const uint32_t* crc32_table() {
+    static uint32_t table[256];
+    static bool inited = []() {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k)
+                c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            table[i] = c;
+        }
+        return true;
+    }();
+    (void)inited;
+    return table;
+}
+inline uint32_t crc32_bytes(uint32_t crc, const void* data, size_t n) {
+    const uint8_t* p = (const uint8_t*)data;
+    const uint32_t* t = crc32_table();
+    for (size_t i = 0; i < n; ++i) crc = t[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
+    return crc;
+}
 inline std::wstring u8_to_w(const std::string& s) {
     if (s.empty()) return L"";
     int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
@@ -135,6 +166,74 @@ inline std::string w_to_u8(const std::wstring& w) {
 }
 inline std::string path_to_u8(const fs::path& p) { return w_to_u8(p.generic_wstring()); }
 inline fs::path u8_to_path(const std::string& s) { return fs::path(u8_to_w(s)); }
+
+// ---------------- 长路径 / 文件系统辅助 ----------------
+// Windows 的 260 字符限制：绝对路径超过约 240 字符时加 \\?\ 前缀，
+// 让 CreateFileW / MoveFileExW / DeleteFileW 等 API 绕过长度限制。
+inline std::wstring win_long_path(const std::wstring& p) {
+    if (p.size() < 240) return p;
+    if (p.compare(0, 4, L"\\\\?\\") == 0) return p;
+    if (p.compare(0, 2, L"\\\\") == 0) return L"\\\\?\\UNC\\" + p.substr(2);
+    if (p.size() >= 2 && p[1] == L':') return L"\\\\?\\" + p;
+    return p;
+}
+inline fs::path win_long_fs(const fs::path& p) { return fs::path(win_long_path(p.wstring())); }
+inline FILE* fx_fopen(const fs::path& p, const wchar_t* mode) {
+    return _wfopen(win_long_path(p.wstring()).c_str(), mode);
+}
+inline DWORD fx_attrs(const fs::path& p) {
+    return GetFileAttributesW(win_long_path(p.wstring()).c_str());
+}
+inline bool fx_exists(const fs::path& p) { return fx_attrs(p) != INVALID_FILE_ATTRIBUTES; }
+inline bool fx_is_dir(const fs::path& p) {
+    DWORD a = fx_attrs(p);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+inline bool fx_is_regular(const fs::path& p) {
+    DWORD a = fx_attrs(p);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+inline bool fx_size(const fs::path& p, u64& out) {
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (!GetFileAttributesExW(win_long_path(p.wstring()).c_str(), GetFileExInfoStandard, &d)) return false;
+    out = ((u64)d.nFileSizeHigh << 32) | (u64)d.nFileSizeLow;
+    return true;
+}
+inline bool fx_remove(const fs::path& p) {
+    DWORD a = fx_attrs(p);
+    if (a == INVALID_FILE_ATTRIBUTES) return true;
+    std::wstring lp = win_long_path(p.wstring());
+    if (a & FILE_ATTRIBUTE_DIRECTORY) return RemoveDirectoryW(lp.c_str()) != 0;
+    return DeleteFileW(lp.c_str()) != 0;
+}
+// 只对绝对盘符路径做长路径递归创建；相对路径/UNC 交给 std::filesystem
+inline bool fx_mkdirs(const fs::path& p) {
+    std::wstring w = p.wstring();
+    if (w.size() < 2 || w[1] != L':') {
+        std::error_code ec;
+        fs::create_directories(p, ec);
+        return fs::is_directory(p, ec);
+    }
+    std::wstring rel = w.substr(2);
+    size_t pos = 0;
+    while ((pos = rel.find(L'\\', pos)) != std::wstring::npos) {
+        std::wstring sub = w.substr(0, 2 + pos);
+        if (sub.size() > 3) CreateDirectoryW(win_long_path(sub).c_str(), nullptr);
+        ++pos;
+    }
+    CreateDirectoryW(win_long_path(w).c_str(), nullptr);
+    return fx_is_dir(p);
+}
+inline bool fx_rename(const fs::path& from, const fs::path& to, std::error_code& ec) {
+    std::wstring f = win_long_path(from.wstring());
+    std::wstring t = win_long_path(to.wstring());
+    if (MoveFileExW(f.c_str(), t.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
+        ec.clear();
+        return true;
+    }
+    ec = std::error_code((int)GetLastError(), std::system_category());
+    return false;
+}
 
 inline std::string pct_encode(const std::string& s) {
     static const char* H = "0123456789ABCDEF";
@@ -177,9 +276,15 @@ inline std::vector<std::string> split_sp(const std::string& line) {
     return out;
 }
 inline bool parse_u64(const std::string& s, u64& out) {
-    if (s.empty()) return false;
+    if (s.empty() || s.size() > 20) return false;
     u64 v = 0;
-    for (char c : s) { if (c < '0' || c > '9') return false; v = v * 10 + (u64)(c - '0'); }
+    const u64 limit = 18446744073709551615ull;   // UINT64_MAX
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        u64 d = (u64)(c - '0');
+        if (v > (limit - d) / 10) return false;  // 溢出
+        v = v * 10 + d;
+    }
     out = v; return true;
 }
 
@@ -266,13 +371,15 @@ inline bool safe_join(const fs::path& root, const std::string& rel_utf8, fs::pat
 
 // ---------------- 哈希 ----------------
 inline bool sha256_file(const fs::path& p, std::string& hex) {
-    FILE* f = _wfopen(p.wstring().c_str(), L"rb");
+    FILE* f = fx_fopen(p, L"rb");
     if (!f) return false;
     SHA256 h; h.init();
     std::vector<uint8_t> buf(kIoBufSize);
     size_t n;
     while ((n = fread(buf.data(), 1, buf.size(), f)) > 0) h.update(buf.data(), n);
+    bool bad = ferror(f) != 0;
     fclose(f);
+    if (bad) return false;
     uint8_t d[32]; h.finish(d); hex = hex32(d);
     return true;
 }
@@ -283,26 +390,27 @@ struct Entry { std::string rel; u64 size; };
 inline void scan_dir(const fs::path& root, std::vector<Entry>& out) {
     out.clear();
     std::error_code ec;
-    fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec);
+    fs::path scanroot = win_long_fs(root);
+    fs::recursive_directory_iterator it(scanroot, fs::directory_options::skip_permission_denied, ec);
     fs::recursive_directory_iterator end;
     if (ec) return;
     for (; it != end; it.increment(ec)) {
         if (ec) break;
         const fs::directory_entry& de = *it;
+        if (!fx_is_regular(de.path())) continue;
         std::error_code ec2;
-        if (!de.is_regular_file(ec2) || ec2) continue;
-        Entry e;
-        e.rel = path_to_u8(fs::relative(de.path(), root, ec2));
-        if (ec2) continue;
-        e.size = (u64)de.file_size(ec2);
-        if (ec2) continue;
+        std::string rel = path_to_u8(fs::relative(de.path(), scanroot, ec2));
+        if (ec2 || rel.empty()) continue;
+        u64 sz = 0;
+        if (!fx_size(de.path(), sz)) continue;
+        Entry e; e.rel = rel; e.size = sz;
         out.push_back(e);
     }
     std::sort(out.begin(), out.end(), [](const Entry& a, const Entry& b) { return a.rel < b.rel; });
 }
 
 // ---------------- 客户端连接 ----------------
-inline SOCKET connect_to(const std::string& host, int port) {
+inline SOCKET connect_to(const std::string& host, int port, int timeout_ms = 8000) {
     addrinfo hints; memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -314,8 +422,28 @@ inline SOCKET connect_to(const std::string& host, int port) {
     for (addrinfo* p = res; p; p = p->ai_next) {
         s = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (s == INVALID_SOCKET) continue;
-        if (connect(s, p->ai_addr, (int)p->ai_addrlen) == 0) break;
-        closesocket(s); s = INVALID_SOCKET;
+        u_long nb = 1;
+        ioctlsocket(s, FIONBIO, &nb);
+        int r = connect(s, p->ai_addr, (int)p->ai_addrlen);
+        if (r != 0) {
+            int err = WSAGetLastError();
+            if (err != WSAEWOULDBLOCK) { closesocket(s); s = INVALID_SOCKET; continue; }
+            fd_set wr, ex;
+            FD_ZERO(&wr); FD_ZERO(&ex);
+            FD_SET(s, &wr); FD_SET(s, &ex);
+            timeval tv;
+            tv.tv_sec = timeout_ms / 1000;
+            tv.tv_usec = (timeout_ms % 1000) * 1000;
+            int n = select(0, nullptr, &wr, &ex, &tv);
+            if (n <= 0) { closesocket(s); s = INVALID_SOCKET; continue; }
+            int soerr = 0; int len = (int)sizeof(soerr);
+            getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&soerr, &len);
+            if (soerr != 0) { closesocket(s); s = INVALID_SOCKET; continue; }
+        }
+        u_long bl = 0;
+        ioctlsocket(s, FIONBIO, &bl);
+        set_io_timeout(s, 30000);
+        break;
     }
     freeaddrinfo(res);
     return s;
@@ -506,50 +634,55 @@ struct ShareFile {
     u64 size;
 };
 
-// 把分享项展开成"可下载文件索引"。同名冲突时自动改名。
+// 生成不冲突的相对路径：第二个 readme.txt 变成 readme (2).txt
+inline std::string unique_rel(const std::string& rel, std::set<std::string>& used) {
+    if (!used.count(rel)) return rel;
+    size_t slash = rel.find_last_of('/');
+    std::string dir = (slash == std::string::npos) ? "" : rel.substr(0, slash + 1);
+    std::string name = (slash == std::string::npos) ? rel : rel.substr(slash + 1);
+    std::string base = name, ext;
+    size_t dot = name.find_last_of('.');
+    if (dot != std::string::npos && dot > 0) {
+        base = name.substr(0, dot);
+        ext = name.substr(dot);
+    }
+    for (int n = 2;; ++n) {
+        std::string cand = dir + base + " (" + std::to_string(n) + ")" + ext;
+        if (!used.count(cand)) return cand;
+    }
+}
+
+// 把分享项展开成"可下载文件索引"。同名冲突（目录/单文件都算）自动改名。
 inline void build_share_index(const std::vector<ShareItem>& items,
                               std::vector<ShareFile>& out) {
     out.clear();
     std::set<std::string> used;
 
     for (const auto& it : items) {
-        std::error_code ec;
         if (it.isDir) {
-            if (!fs::is_directory(it.path, ec)) continue;
+            if (!fx_is_dir(it.path)) continue;
             std::vector<Entry> files;
             scan_dir(it.path, files);
             for (const auto& e : files) {
-                if (used.count(e.rel)) continue;
-                used.insert(e.rel);
+                std::string rel = unique_rel(e.rel, used);
+                used.insert(rel);
                 ShareFile sf;
-                sf.rel = e.rel;
+                sf.rel = rel;
                 sf.src = it.path / u8_to_path(e.rel);
                 sf.size = e.size;
                 out.push_back(sf);
             }
         } else {
-            if (!fs::is_regular_file(it.path, ec)) continue;
+            if (!fx_is_regular(it.path)) continue;
             std::string name = path_to_u8(it.path.filename());
-            std::string rel = name;
-            if (used.count(rel)) {
-                std::string base = name, ext;
-                size_t dot = name.find_last_of('.');
-                if (dot != std::string::npos && dot > 0) {
-                    base = name.substr(0, dot);
-                    ext = name.substr(dot);
-                }
-                for (int n = 2;; ++n) {
-                    std::string cand = base + " (" + std::to_string(n) + ")" + ext;
-                    if (!used.count(cand)) { rel = cand; break; }
-                }
-            }
+            std::string rel = unique_rel(name, used);
             used.insert(rel);
             ShareFile sf;
             sf.rel = rel;
             sf.src = it.path;
-            ec.clear();
-            sf.size = (u64)fs::file_size(it.path, ec);
-            if (ec) sf.size = 0;
+            u64 sz = 0;
+            fx_size(it.path, sz);
+            sf.size = sz;
             out.push_back(sf);
         }
     }
@@ -623,12 +756,21 @@ inline std::vector<std::string> read_text_lines(const std::wstring& path) {
 }
 
 inline bool write_text_lines(const std::wstring& path, const std::vector<std::string>& lines) {
-    FILE* f = _wfopen(path.c_str(), L"wb");
+    // 先写临时文件再原子替换，避免掉电/崩溃留下半截配置
+    std::wstring tmp = path + L".tmp";
+    FILE* f = _wfopen(tmp.c_str(), L"wb");
     if (!f) return false;
+    bool ok = true;
     for (const auto& l : lines) {
-        fwrite(l.data(), 1, l.size(), f);
-        fwrite("\r\n", 1, 2, f);
+        if (fwrite(l.data(), 1, l.size(), f) != l.size()) ok = false;
+        if (fwrite("\r\n", 1, 2, f) != 2) ok = false;
     }
-    fclose(f);
+    if (fclose(f) != 0) ok = false;
+    if (!ok) { _wremove(tmp.c_str()); return false; }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        _wremove(tmp.c_str());
+        return false;
+    }
     return true;
 }
