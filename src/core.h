@@ -20,6 +20,8 @@
 #include <algorithm>
 #include <filesystem>
 #include <set>
+#include <functional>
+#include <atomic>
 
 namespace fs = std::filesystem;
 typedef unsigned long long u64;
@@ -173,8 +175,12 @@ inline fs::path u8_to_path(const std::string& s) { return fs::path(u8_to_w(s)); 
 inline std::wstring win_long_path(const std::wstring& p) {
     if (p.size() < 240) return p;
     if (p.compare(0, 4, L"\\\\?\\") == 0) return p;
-    if (p.compare(0, 2, L"\\\\") == 0) return L"\\\\?\\UNC\\" + p.substr(2);
-    if (p.size() >= 2 && p[1] == L':') return L"\\\\?\\" + p;
+    // \\?\ 命名空间绕过 MAX_PATH，但只认反斜杠：正斜杠不会被规范化，
+    // 混合分隔符（如 C:\a/b/c）会直接 CreateFile 失败，必须先把 / 转成 \。
+    std::wstring q = p;
+    for (auto& c : q) if (c == L'/') c = L'\\';
+    if (q.compare(0, 2, L"\\\\") == 0) return L"\\\\?\\UNC\\" + q.substr(2);
+    if (q.size() >= 2 && q[1] == L':') return L"\\\\?\\" + q;
     return p;
 }
 inline fs::path win_long_fs(const fs::path& p) { return fs::path(win_long_path(p.wstring())); }
@@ -412,26 +418,105 @@ inline bool sha256_file(const fs::path& p, std::string& hex) {
 // ---------------- 文件条目 / 扫描 ----------------
 struct Entry { std::string rel; u64 size; };
 
-inline void scan_dir(const fs::path& root, std::vector<Entry>& out) {
-    out.clear();
-    std::error_code ec;
-    fs::path scanroot = win_long_fs(root);
-    fs::recursive_directory_iterator it(scanroot, fs::directory_options::skip_permission_denied, ec);
-    fs::recursive_directory_iterator end;
-    if (ec) return;
-    for (; it != end; it.increment(ec)) {
-        if (ec) break;
-        const fs::directory_entry& de = *it;
-        if (!fx_is_regular(de.path())) continue;
-        std::error_code ec2;
-        std::string rel = path_to_u8(fs::relative(de.path(), scanroot, ec2));
-        if (ec2 || rel.empty()) continue;
-        u64 sz = 0;
-        if (!fx_size(de.path(), sz)) continue;
-        Entry e; e.rel = rel; e.size = sz;
-        out.push_back(e);
+struct ScanStats {
+    size_t files = 0;            // 文件数
+    u64    bytes = 0;            // 总字节
+    size_t skipped = 0;          // 读不到属性 / 超深 / 路径对不上
+    size_t reparse = 0;          // 跳过的 junction / 符号链接
+    bool   truncated = false;    // 超过上限提前结束
+};
+
+// Win8 才有的 FIND_FIRST_EX_LARGE_FETCH 在老工具链头文件里可能没定义
+#ifndef FIND_FIRST_EX_LARGE_FETCH
+#define FIND_FIRST_EX_LARGE_FETCH 2
+#endif
+
+inline std::wstring scan_dir_child(const std::wstring& d, const std::wstring& n) {
+    if (d.size() >= 3 && d.back() == L':') return d + L"\\" + n;   // 盘根 "\\?\C:"
+    if (!d.empty() && d.back() != L'\\' && d.back() != L'/') return d + L"\\" + n;
+    return d + n;
+}
+
+// 内部递归：用 FindFirstFileExW 一次枚举就拿到"属性 + 大小 + 名字"，
+// 不再像 std::filesystem 那样逐文件 GetFileAttributesExW + fs::relative（会做规范化、可能因权限失败漏文件）。
+inline void scan_walk_impl(const std::wstring& fullDir, const std::wstring& relDir, int depth,
+                           std::vector<Entry>& out, u64& bytes, bool& truncated,
+                           size_t& skipped, size_t& reparse,
+                           const std::atomic<bool>* cancel,
+                           const std::function<void(size_t, u64)>& progress) {
+    if (depth > 64) { ++skipped; return; }
+
+    WIN32_FIND_DATAW fd;
+    std::wstring pat = scan_dir_child(fullDir, L"*");
+    HANDLE h = FindFirstFileExW(pat.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch,
+                                nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (err == ERROR_INVALID_PARAMETER || err == ERROR_CALL_NOT_IMPLEMENTED || err == ERROR_NOT_SUPPORTED)
+            h = FindFirstFileW(pat.c_str(), &fd);   // FAT / 网络盘等回退
     }
+    if (h == INVALID_HANDLE_VALUE) { ++skipped; return; }
+
+    do {
+        const wchar_t* n = fd.cFileName;
+        if (n[0] == L'.' && (n[1] == 0 || (n[1] == L'.' && n[2] == 0))) continue;
+        if (cancel && cancel->load(std::memory_order_relaxed)) break;
+
+        bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        bool isReparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        std::wstring childFull = scan_dir_child(fullDir, n);
+        std::wstring childRel = relDir.empty() ? std::wstring(n) : scan_dir_child(relDir, n);
+
+        if (isDir) {
+            if (isReparse) { ++reparse; continue; }   // junction / symlink：不跟，避免目录环
+            scan_walk_impl(childFull, childRel, depth + 1, out, bytes, truncated,
+                           skipped, reparse, cancel, progress);
+            if (truncated) break;
+        } else {
+            if (isReparse) { ++reparse; continue; }
+            Entry e;
+            e.rel = w_to_u8(fs::path(childRel).generic_wstring());
+            e.size = ((u64)fd.nFileSizeHigh << 32) | (u64)fd.nFileSizeLow;
+            bytes += e.size;
+            out.push_back(e);
+            if (out.size() >= 4000000) { truncated = true; break; }
+            if ((out.size() & 0x3FF) == 0 && progress) progress(out.size(), bytes);
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+// 递归扫描目录。cancel 非空时每个条目检查一次；
+// progress 每 1024 个文件回调一次 (files, bytes)。
+inline void scan_dir(const fs::path& root, std::vector<Entry>& out,
+                     const std::atomic<bool>* cancel = nullptr,
+                     const std::function<void(size_t, u64)>& progress = {},
+                     ScanStats* stats = nullptr) {
+    out.clear();
+
+    std::wstring full = root.wstring();
+    if (full.size() >= 2 && full[1] == L':') {
+        if (full.compare(0, 4, L"\\\\?\\") != 0) full = L"\\\\?\\" + full;
+    } else if (full.compare(0, 2, L"\\\\") == 0) {
+        if (full.compare(0, 8, L"\\\\?\\UNC\\") != 0) full = L"\\\\?\\UNC\\" + full.substr(2);
+    }
+    while (full.size() > 3 && (full.back() == L'\\' || full.back() == L'/')) full.pop_back();
+
+    size_t skipped = 0, reparse = 0;
+    u64 bytes = 0;
+    bool truncated = false;
+    scan_walk_impl(full, L"", 0, out, bytes, truncated, skipped, reparse, cancel, progress);
+
     std::sort(out.begin(), out.end(), [](const Entry& a, const Entry& b) { return a.rel < b.rel; });
+
+    if (stats) {
+        stats->files = out.size();
+        stats->bytes = bytes;
+        stats->skipped = skipped;
+        stats->reparse = reparse;
+        stats->truncated = truncated;
+    }
+    if (progress) progress(out.size(), bytes);
 }
 
 // ---------------- 客户端连接 ----------------
@@ -555,7 +640,9 @@ inline bool is_virtual_adapter(const std::string& desc) {
         "vmware", "virtualbox", "hyper-v", "vethernet", "wsl", "loopback",
         "npcap", "tap-windows", "bluetooth", "zerotier", "wireguard",
         "openvpn", "pdanet", "virtual wifi", "wi-fi direct", "kernel debug",
-        "docker", "clash", "mihomo", "v2ray"
+        "docker", "clash", "mihomo", "v2ray",
+        // 隧道网卡：地址是伪造/映射出来的，对方连不上，必须排除
+        "teredo", "isatap", "6to4", "6rd", "tunnel adapter"
     };
     std::string d = desc;
     for (auto& c : d) c = (char)tolower((unsigned char)c);
@@ -624,6 +711,13 @@ inline std::vector<NetAddr> local_addresses() {
                 if (!inet_ntop(AF_INET6, &s6->sin6_addr, ipbuf, sizeof(ipbuf))) continue;
                 const unsigned char* p6 = (const unsigned char*)&s6->sin6_addr;
                 if ((p6[0] & 0xE0) != 0x20) continue;          // 只留 2000::/3 全球单播
+                // 2000::/3 里还混着几种"看着像公网、实际连不上"的地址：
+                if (p6[0] == 0x20 && p6[1] == 0x01 && p6[2] == 0x00 && p6[3] == 0x00)
+                    continue;                                  // Teredo 2001:0::/32
+                if (p6[0] == 0x20 && p6[1] == 0x02)
+                    continue;                                  // 6to4 2002::/16
+                if (p6[0] == 0x20 && p6[1] == 0x01 && p6[2] == 0x0D && p6[3] == 0xB8)
+                    continue;                                  // 文档示例 2001:db8::/32
                 NetAddr na; na.ip = ipbuf; na.kind = AK_IPV6; na.ifdesc = desc;
                 if (!has_addr(out, ipbuf)) out.push_back(na);
             }
@@ -678,16 +772,30 @@ inline std::string unique_rel(const std::string& rel, std::set<std::string>& use
 }
 
 // 把分享项展开成"可下载文件索引"。同名冲突（目录/单文件都算）自动改名。
+// cancel / progress / stats 会透传给 scan_dir，供 GUI 在后台线程扫描时显示进度。
 inline void build_share_index(const std::vector<ShareItem>& items,
-                              std::vector<ShareFile>& out) {
+                              std::vector<ShareFile>& out,
+                              const std::atomic<bool>* cancel = nullptr,
+                              const std::function<void(size_t, u64)>& progress = {},
+                              ScanStats* total = nullptr) {
     out.clear();
     std::set<std::string> used;
 
+    ScanStats agg;
+    u64 bytes = 0;
+
     for (const auto& it : items) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) break;
         if (it.isDir) {
             if (!fx_is_dir(it.path)) continue;
             std::vector<Entry> files;
-            scan_dir(it.path, files);
+            size_t base = out.size();
+            u64 baseBytes = bytes;
+            ScanStats st;
+            scan_dir(it.path, files, cancel,
+                     [&](size_t n, u64 b) { if (progress) progress(base + n, baseBytes + b); },
+                     &st);
+            bytes += st.bytes;
             for (const auto& e : files) {
                 std::string rel = unique_rel(e.rel, used);
                 used.insert(rel);
@@ -697,6 +805,9 @@ inline void build_share_index(const std::vector<ShareItem>& items,
                 sf.size = e.size;
                 out.push_back(sf);
             }
+            agg.skipped += st.skipped;
+            agg.reparse += st.reparse;
+            agg.truncated = agg.truncated || st.truncated;
         } else {
             if (!fx_is_regular(it.path)) continue;
             std::string name = path_to_u8(it.path.filename());
@@ -708,12 +819,21 @@ inline void build_share_index(const std::vector<ShareItem>& items,
             u64 sz = 0;
             fx_size(it.path, sz);
             sf.size = sz;
+            bytes += sz;
             out.push_back(sf);
         }
     }
 
     std::sort(out.begin(), out.end(),
               [](const ShareFile& a, const ShareFile& b) { return a.rel < b.rel; });
+
+    if (total) {
+        total->files = out.size();
+        total->bytes = bytes;
+        total->skipped = agg.skipped;
+        total->reparse = agg.reparse;
+        total->truncated = agg.truncated;
+    }
 }
 
 inline const ShareFile* find_share_file(const std::vector<ShareFile>& idx,

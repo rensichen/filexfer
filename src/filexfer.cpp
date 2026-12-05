@@ -122,7 +122,14 @@ static void handle_client(SOCKET cs, const std::vector<ShareFile>& idx) {
         }
 
         if (cmd == "GET") {
-            if (t.size() != 3) { if (!c.writeLine("ERR bad get")) break; continue; }
+            // GET <path> <offset> [<length>]
+            //   不带 length：发到文件末尾（老客户端行为）
+            //   带 length  ：只发 length 字节（分段并行下载）
+            if (t.size() != 3 && t.size() != 4) {
+                if (!c.writeLine("ERR bad get")) break;
+                continue;
+            }
+            bool ranged = (t.size() == 4);
             std::string rel = pct_decode(t[1]);
             u64 offset = 0;
             if (!parse_u64(t[2], offset)) { if (!c.writeLine("ERR bad offset")) break; continue; }
@@ -133,16 +140,25 @@ static void handle_client(SOCKET cs, const std::vector<ShareFile>& idx) {
             u64 total = sf->size;
             if (offset > total) { if (!c.writeLine("ERR offset beyond size")) break; continue; }
 
+            u64 sendLen = total - offset;
+            if (ranged) {
+                u64 want = 0;
+                if (!parse_u64(t[3], want)) { if (!c.writeLine("ERR bad length")) break; continue; }
+                if (want < sendLen) sendLen = want;
+            }
+
             FILE* f = fx_fopen(sf->src, L"rb");
             if (!f) { if (!c.writeLine("ERR open failed")) break; continue; }
             _fseeki64(f, (__int64)offset, SEEK_SET);
             if (!c.writeLine("OK " + std::to_string(total))) { fclose(f); break; }
 
-            printf("[server] GET %s  (offset=%llu / %llu)\n", rel.c_str(),
-                   (unsigned long long)offset, (unsigned long long)total);
+            if (!ranged) {
+                printf("[server] GET %s  (offset=%llu / %llu)\n", rel.c_str(),
+                       (unsigned long long)offset, (unsigned long long)total);
+            }
 
             std::vector<char> buf(kIoBufSize);
-            u64 remain = total - offset, sent = 0;
+            u64 remain = sendLen, sent = 0;
             auto t0 = std::chrono::steady_clock::now();
             bool fail = false;
             while (remain > 0) {
@@ -222,10 +238,14 @@ static int cmd_serve(const std::vector<ShareItem>& items, int port) {
                w_to_u8(fs::absolute(it.path).wstring()).c_str());
     }
     printf("==============================================\n");
-    printf(" 本机可用地址（客户端 --host 填这些）：\n");
+    printf(" 本机可用地址（客户端 --host 直接填下面的地址，不要带端口）：\n");
     std::vector<NetAddr> addrs = local_addresses();
     if (addrs.empty()) printf("   （没有检测到可用地址）\n");
-    for (const auto& a : addrs) printf("   %s:%d\n", a.ip.c_str(), port);
+    for (const auto& a : addrs) {
+        // IPv6 裸地址给 --host 用没问题；浏览器/分享地址才需要 [ip]:port 形式
+        bool v6 = (a.ip.find(':') != std::string::npos);
+        printf("   %-46s %s\n", a.ip.c_str(), v6 ? "IPv6" : (a.kind == AK_TAILSCALE ? "Tailscale" : (a.kind == AK_LAN4 ? "局域网" : "公网")));
+    }
     printf("==============================================\n");
     printf(" 客户端命令示例：\n");
     printf("   filexfer.exe list --host <服务器IP> --port %d\n", port);

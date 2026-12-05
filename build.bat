@@ -47,9 +47,12 @@ if not exist "%BIN%" mkdir "%BIN%"
 
 echo [1/3] compiling resources ...
 pushd "%SRC%"
-"%MINGWSHORT%\bin\windres.exe" app.rc -O coff -o "%BIN%\app.res"
+REM --codepage=65001: the .rc files are UTF-8; without this windres decodes
+REM them in the OEM codepage and the Chinese VERSIONINFO strings end up as
+REM mojibake in the exe properties / Task Manager.
+"%MINGWSHORT%\bin\windres.exe" --codepage=65001 app.rc -O coff -o "%BIN%\app.res"
 if errorlevel 1 goto res_failed
-"%MINGWSHORT%\bin\windres.exe" cli.rc -O coff -o "%BIN%\cli.res"
+"%MINGWSHORT%\bin\windres.exe" --codepage=65001 cli.rc -O coff -o "%BIN%\cli.res"
 if errorlevel 1 goto res_failed
 popd
 

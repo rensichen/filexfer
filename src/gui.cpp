@@ -53,6 +53,8 @@ enum { ID_APP_BG_PICK = 2101, ID_APP_BG_CLEAR };
 #define WM_APP_SHOWME    (WM_APP + 5)
 #define WM_APP_STATUS    (WM_APP + 6)
 #define WM_APP_LISTFAIL  (WM_APP + 7)
+#define WM_APP_SCAN      (WM_APP + 8)   // 后台扫描进度
+#define WM_APP_SCANDONE  (WM_APP + 9)   // 后台扫描完成（lParam = ScanResult*）
 
 #define TIMER_UI    1
 #define TIMER_HOVER 2
@@ -86,6 +88,7 @@ static HFONT  g_hUiFont = nullptr;   // 原生 EDIT
 static HFONT  g_hUiFontSm = nullptr; // 原生列表 / 表头
 
 static int  g_mode = 0;             // 0=发送 1=接收
+static int  g_parallelSegs = 4;     // 大文件分段并行下载的段数（配置项 segs=）
 static std::atomic<bool> g_serverRunning{ false };
 static bool g_connectBusy = false;     // 正在连接（防止重复点击）
 static HANDLE g_srvThread = nullptr;
@@ -124,6 +127,26 @@ static std::vector<ShareItem> g_share;
 static std::vector<ShareFile> g_shareIndex;
 static CRITICAL_SECTION g_sharecs;
 static std::wstring g_shareSummary = L"还没有添加内容";
+
+// ---- 分享内容扫描（后台线程，避免大文件夹把 UI 卡死）----
+struct ScanResult {
+    std::vector<ShareFile>* index = nullptr;
+    size_t files = 0;
+    u64    bytes = 0;
+    size_t skipped = 0;
+    size_t reparse = 0;
+    bool   truncated = false;
+};
+static CRITICAL_SECTION g_scanSchedCs;   // 保护 g_scanStale / g_scanBusy
+static CRITICAL_SECTION g_scanSnapCs;    // 保护 g_scanSnapshot
+static bool g_scanStale = false;         // 有未扫描的改动
+static bool g_scanBusy = false;          // 已有扫描线程在跑
+static bool g_scanStartPending = false;  // 扫完自动开始分享
+static std::vector<ShareItem> g_scanSnapshot;
+static std::atomic<bool> g_scanCancel{ false };
+static std::atomic<size_t> g_scanFound{ 0 };
+static std::atomic<unsigned long long> g_scanFoundBytes{ 0 };
+static HANDLE g_scanThread = nullptr;
 static HWND hAddrEdit, hConnectBtn, hHistBtn, hFiles, hAllBtn;
 static HWND hOutEdit, hOutBtn, hDlBtn, hCancelBtn, hVerifyBtn, hOpenBtn;
 
@@ -280,6 +303,9 @@ static void LoadConfig() {
             g_bgPath = u8_to_w(line.substr(11));
         } else if (line.rfind("addrmode=", 0) == 0) {
             g_addrMode = atoi(line.substr(9).c_str());
+        } else if (line.rfind("segs=", 0) == 0) {
+            int n = atoi(line.substr(5).c_str());
+            if (n >= 1 && n <= 16) g_parallelSegs = n;   // 1 = 关闭分段并行
         }
     }
 }
@@ -289,6 +315,7 @@ static void SaveConfig() {
     for (const auto& h : g_hosts) lines.push_back("host=" + h);
     if (!g_bgPath.empty()) lines.push_back("background=" + w_to_u8(g_bgPath));
     lines.push_back("addrmode=" + std::to_string(g_addrMode));
+    lines.push_back("segs=" + std::to_string(g_parallelSegs));
     write_text_lines(app_config_path(), lines);
 }
 
@@ -373,15 +400,15 @@ static void RebuildShareIndex() {
 
 static void FillShareList();
 
-static void AddShareItem(const std::wstring& pathW, bool isDir) {
-    if (pathW.empty()) return;
+// 只把条目加进列表，不触发扫描（由调用方合并后调用 CommitShareChange）
+static bool AddShareItem(const std::wstring& pathW, bool isDir) {
+    if (pathW.empty()) return false;
     fs::path p(pathW);
     for (const auto& it : g_share) {
-        if (it.path == p && it.isDir == isDir) return;   // 已存在
+        if (it.path == p && it.isDir == isDir) return false;   // 已存在
     }
     g_share.push_back(ShareItem{ p, isDir });
-    RebuildShareIndex();
-    FillShareList();
+    return true;
 }
 
 static std::vector<std::string> PickFiles(HWND owner) {
@@ -450,6 +477,95 @@ static void FillShareList() {
                          u8_to_w(human_size(total));
     }
     if (g_hwnd) InvalidateRect(g_hwnd, &L.s1Summary, FALSE);
+}
+
+// ------------------------- 后台扫描 -------------------------
+// 扫描放到独立线程：UI 线程只把 g_share 快照丢过去，扫完再用消息回填索引，
+// 这样几十万个文件的文件夹也不会把窗口卡成「未响应」。
+static DWORD WINAPI ScanWorker(LPVOID) {
+    for (;;) {
+        EnterCriticalSection(&g_scanSchedCs);
+        if (!g_scanStale) { g_scanBusy = false; LeaveCriticalSection(&g_scanSchedCs); break; }
+        g_scanStale = false;
+        LeaveCriticalSection(&g_scanSchedCs);
+
+        std::vector<ShareItem> items;
+        EnterCriticalSection(&g_scanSnapCs);
+        items = g_scanSnapshot;
+        LeaveCriticalSection(&g_scanSnapCs);
+
+        ScanResult* r = new ScanResult();
+        r->index = new std::vector<ShareFile>();
+        ScanStats st;
+        g_scanCancel.store(false);
+        build_share_index(items, *r->index, &g_scanCancel,
+                          [](size_t n, u64 b) {
+                              g_scanFound.store(n);
+                              g_scanFoundBytes.store(b);
+                              PostMessageW(g_hwnd, WM_APP_SCAN, 0, 0);
+                          },
+                          &st);
+        r->files = st.files;
+        r->bytes = st.bytes;
+        r->skipped = st.skipped;
+        r->reparse = st.reparse;
+        r->truncated = st.truncated;
+        if (!PostMessageW(g_hwnd, WM_APP_SCANDONE, 0, (LPARAM)r)) {
+            delete r->index;
+            delete r;
+        }
+    }
+    return 0;
+}
+
+// UI 线程：安排一次后台扫描（扫描期间的多次改动会合并成一次补扫）
+static void ScheduleScan() {
+    EnterCriticalSection(&g_scanSnapCs);
+    g_scanSnapshot = g_share;
+    LeaveCriticalSection(&g_scanSnapCs);
+
+    bool spawn = false;
+    EnterCriticalSection(&g_scanSchedCs);
+    g_scanStale = true;
+    if (!g_scanBusy) { g_scanBusy = true; spawn = true; }
+    LeaveCriticalSection(&g_scanSchedCs);
+    if (!spawn) return;
+
+    if (g_scanThread) {
+        // 只有 g_scanBusy==false 才走到这里，说明上一个扫描线程已经退出
+        WaitForSingleObject(g_scanThread, INFINITE);
+        CloseHandle(g_scanThread);
+        g_scanThread = nullptr;
+    }
+    g_scanThread = CreateThread(nullptr, 0, ScanWorker, nullptr, 0, nullptr);
+    if (!g_scanThread) {
+        EnterCriticalSection(&g_scanSchedCs);
+        g_scanBusy = false;
+        LeaveCriticalSection(&g_scanSchedCs);
+        PostMessageW(g_hwnd, WM_APP_SCANDONE, 0, 0);
+    }
+}
+
+static bool ShareScanPending() {
+    EnterCriticalSection(&g_scanSchedCs);
+    bool pending = g_scanBusy || g_scanStale;
+    LeaveCriticalSection(&g_scanSchedCs);
+    return pending;
+}
+
+// UI 线程：分享内容变化后调用，异步重建索引
+static void CommitShareChange() {
+    if (!IsWindow(g_hwnd)) {          // 启动早期（--serve 参数）直接同步扫
+        RebuildShareIndex();
+        FillShareList();
+        return;
+    }
+    FillShareList();
+    g_shareSummary = L"正在扫描分享内容…";
+    g_statusText = L"正在扫描分享内容…";
+    EnableWindow(hShareBtn, FALSE);
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+    ScheduleScan();
 }
 
 // ============================================================
@@ -1037,7 +1153,13 @@ static void handle_protocol(Conn& c, const std::string& peer) {
         }
 
         if (cmd == "GET") {
-            if (t.size() != 3) { if (!c.writeLine("ERR bad get")) break; continue; }
+            // GET <path> <offset>            -> 发到文件末尾（老客户端）
+            // GET <path> <offset> <length>   -> 只发 length 字节（分段并行下载）
+            if (t.size() != 3 && t.size() != 4) {
+                if (!c.writeLine("ERR bad get")) break;
+                continue;
+            }
+            bool ranged = (t.size() == 4);
             std::string rel = pct_decode(t[1]);
             u64 offset = 0;
             if (!parse_u64(t[2], offset)) { if (!c.writeLine("ERR bad offset")) break; continue; }
@@ -1048,16 +1170,25 @@ static void handle_protocol(Conn& c, const std::string& peer) {
             u64 total = sf.size;
             if (offset > total) { if (!c.writeLine("ERR offset beyond size")) break; continue; }
 
+            u64 sendLen = total - offset;
+            if (ranged) {
+                u64 want = 0;
+                if (!parse_u64(t[3], want)) { if (!c.writeLine("ERR bad length")) break; continue; }
+                if (want < sendLen) sendLen = want;
+            }
+
             FILE* f = fx_fopen(sf.src, L"rb");
             if (!f) { if (!c.writeLine("ERR open failed")) break; continue; }
             _fseeki64(f, (__int64)offset, SEEK_SET);
             if (!c.writeLine("OK " + std::to_string(total))) { fclose(f); break; }
 
-            log_w(L"客户端 " + u8_to_w(peer) + L" 开始下载：" + u8_to_w(rel) +
-                  (offset ? (L"（从 " + u8_to_w(human_size(offset)) + L" 续传）") : L""));
+            if (!ranged) {
+                log_w(L"客户端 " + u8_to_w(peer) + L" 开始下载：" + u8_to_w(rel) +
+                      (offset ? (L"（从 " + u8_to_w(human_size(offset)) + L" 续传）") : L""));
+            }
 
             std::vector<char> buf(kIoBufSize);
-            u64 remain = total - offset, sent = 0;
+            u64 remain = sendLen, sent = 0;
             auto t0 = GetTickCount64();
             bool fail = false;
             while (remain > 0 && g_serverRunning) {
@@ -1070,11 +1201,13 @@ static void handle_protocol(Conn& c, const std::string& peer) {
             fclose(f);
             if (fail) break;
 
-            double secs = (GetTickCount64() - t0) / 1000.0;
-            if (secs < 0.001) secs = 0.001;
-            double bps = (double)sent / secs;
-            std::wstring sp = L"  平均 " + u8_to_w(human_size((u64)bps)) + L"/s";
-            log_w(L"完成：" + u8_to_w(rel) + L"  " + u8_to_w(human_size(sent)) + sp);
+            if (!ranged) {
+                double secs = (GetTickCount64() - t0) / 1000.0;
+                if (secs < 0.001) secs = 0.001;
+                double bps = (double)sent / secs;
+                std::wstring sp = L"  平均 " + u8_to_w(human_size((u64)bps)) + L"/s";
+                log_w(L"完成：" + u8_to_w(rel) + L"  " + u8_to_w(human_size(sent)) + sp);
+            }
             continue;
         }
 
@@ -1283,6 +1416,261 @@ static bool fetch_hash_fresh(const std::string& host, int port,
     return false;
 }
 
+
+// ============================================================
+//  分段并行下载（大文件提速）
+// ============================================================
+// 协议：GET <path> <offset> [<length>]
+//   带 length 时服务端只发 length 字节。老服务端会回 "ERR bad get"，
+//   客户端检测到后自动退回单连接下载，不影响兼容性。
+//
+// 写入策略：第 i 段先下到 <part>.i，主线程按 0,1,2... 的顺序追加进
+// <part>，追加完就删掉临时文件。这样 <part> 永远是一段连续前缀，
+// 断点续传的 "have = part 大小" 语义完全不用改；磁盘占用也只有 1 份。
+
+static const u64 kSegMinSize = 8ull * 1024 * 1024;    // 小于 8MB 不值得分段
+
+struct SegTask {
+    std::string host;
+    int         port;
+    std::string rel;
+    fs::path    part;
+    u64         base;       // 已有前缀（have）
+    u64         total;      // 文件总大小
+    u64         chunkLen;   // 每段长度
+    int         chunks;     // 段数
+
+    std::vector<LONG> state;          // 0=未完成 1=已完成
+    std::atomic<int>  nextChunk;
+    std::atomic<u64>  bytesDone;
+    std::atomic<int>  failed;
+    std::atomic<int>  unsupported;
+};
+
+static fs::path seg_temp(const fs::path& part, int i) {
+    fs::path p = part;
+    p += L".";
+    p += std::to_wstring(i);
+    return p;
+}
+
+// 清理分段临时文件。<part>.N 可能还被刚退出的 worker 占着句柄，
+// DeleteFile 会失败，所以重试几次。
+static void seg_clean_temps(const fs::path& part, int chunks) {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        bool left = false;
+        for (int i = 0; i < chunks; ++i) {
+            fs::path p = seg_temp(part, i);
+            if (!fx_exists(p)) continue;
+            fx_remove(p);
+            if (fx_exists(p)) left = true;
+        }
+        if (!left) return;
+        Sleep(150);
+    }
+}
+
+static bool seg_cancelled() {
+    return InterlockedCompareExchange(&g_dlCancel, 0, 0) != 0 ||
+           InterlockedCompareExchange(&g_dlActive, 1, 1) == 0;
+}
+
+static DWORD WINAPI seg_worker(LPVOID p) {
+    SegTask* t = (SegTask*)p;
+    Conn c;
+    bool up = false;
+    for (int attempt = 0; attempt < 3 && !up; ++attempt) {
+        c.s = connect_to(t->host, t->port);
+        if (c.s != INVALID_SOCKET) {
+            set_io_timeout(c.s, 60000);
+            if (do_handshake(c)) up = true;
+        }
+        if (!up) { c.close(); Sleep(400); }
+    }
+    if (!up) { t->failed.store(1); return 0; }
+
+    std::vector<char> buf(256 * 1024);
+    for (;;) {
+        if (t->failed.load()) break;
+        if (seg_cancelled()) break;
+        int i = t->nextChunk.fetch_add(1);
+        if (i >= t->chunks) break;
+
+        u64 start = t->base + (u64)i * t->chunkLen;
+        u64 len = (std::min)(t->chunkLen, t->total - start);
+        fs::path tmp = seg_temp(t->part, i);
+        FILE* f = fx_fopen(tmp, L"wb");
+        if (!f) { t->failed.store(1); break; }
+
+        bool ok = false;
+        do {
+            std::string cmd = "GET " + pct_encode(t->rel) + " " +
+                              std::to_string(start) + " " + std::to_string(len);
+            if (!c.writeLine(cmd)) break;
+            std::string line;
+            if (!c.readLine(line)) break;
+            auto tk = split_sp(line);
+            if (tk.empty()) break;
+            if (tk[0] != "OK") {
+                if (tk[0] == "ERR") t->unsupported.store(1);
+                break;
+            }
+            u64 total = 0;
+            if (tk.size() < 2 || !parse_u64(tk[1], total) || total != t->total) break;
+
+            u64 remain = len;
+            ok = true;
+            while (remain > 0) {
+                if (t->failed.load() || seg_cancelled()) { ok = false; break; }
+                size_t want = (size_t)(std::min)(remain, (u64)buf.size());
+                if (!c.readExact(buf.data(), want)) { ok = false; break; }
+                if (fwrite(buf.data(), 1, want, f) != want) { ok = false; break; }
+                remain -= want;
+                t->bytesDone.fetch_add(want);
+            }
+        } while (0);
+
+        fclose(f);
+        if (!ok) {
+            fx_remove(tmp);
+            if (!t->unsupported.load()) t->failed.store(1);
+            break;
+        }
+        InterlockedExchange(&t->state[i], 1);
+    }
+    c.close();
+    return 0;
+}
+
+// 返回：1 成功  0 失败/取消  -1 对方不支持分段（调用方退回单连接）
+static int run_segmented(const std::string& host, int port, const Entry& e,
+                         const fs::path& part, u64 have, u64& moved_out) {
+    moved_out = 0;
+    u64 remainAll = e.size - have;
+    if (remainAll < kSegMinSize) return -1;
+    int want = g_parallelSegs;
+    if (want < 2) return -1;
+
+    // 段长固定窗口 8~64MB，而不是"总量均分"：
+    //   - 太小 → 请求次数多、握手开销占比高
+    //   - 太大 → 取消/断电时丢掉的数据多（part 只保留已落盘的连续前缀）
+    // 目标是每个 worker 大约分到 8 段，兼顾并行度和落盘粒度。
+    u64 chunk = remainAll / ((u64)want * 8);
+    const u64 kMinChunk = 8ull * 1024 * 1024;
+    const u64 kMaxChunk = 64ull * 1024 * 1024;
+    if (chunk < kMinChunk) chunk = kMinChunk;
+    if (chunk > kMaxChunk) chunk = kMaxChunk;
+    const u64 kAlign = 1024 * 1024;
+    chunk = ((chunk + kAlign - 1) / kAlign) * kAlign;
+    int chunks = (int)((remainAll + chunk - 1) / chunk);
+    if (chunks < 2) return -1;
+    if (chunks > 200000) return -1;
+
+    SegTask t;
+    t.host = host;
+    t.port = port;
+    t.rel = e.rel;
+    t.part = part;
+    t.base = have;
+    t.total = e.size;
+    t.chunkLen = chunk;
+    t.chunks = chunks;
+    t.state.assign((size_t)chunks, 0);
+    t.nextChunk.store(0);
+    t.bytesDone.store(0);
+    t.failed.store(0);
+    t.unsupported.store(0);
+
+    int nw = (std::min)(chunks, want);
+    std::vector<HANDLE> threads;
+    threads.reserve((size_t)nw);
+    for (int i = 0; i < nw; ++i) {
+        HANDLE h = CreateThread(nullptr, 0, seg_worker, &t, 0, nullptr);
+        if (h) threads.push_back(h);
+    }
+    if (threads.empty()) return 0;
+
+    FILE* out = fx_fopen(part, L"ab");
+    if (!out) {
+        t.failed.store(1);
+        WaitForMultipleObjects((DWORD)threads.size(), threads.data(), TRUE, 3000);
+        for (HANDLE h : threads) CloseHandle(h);
+        seg_clean_temps(part, chunks);
+        return 0;
+    }
+
+    bool aborted = false;
+    std::vector<char> copyBuf(1 << 20);
+    for (int i = 0; i < chunks; ++i) {
+        // 等第 i 段下载完（严格按序，保证 part 是连续前缀）
+        for (;;) {
+            if (InterlockedCompareExchange(&t.state[i], 1, 1)) break;
+            if (t.failed.load() || seg_cancelled()) { aborted = true; break; }
+            EnterCriticalSection(&g_dlcs);
+            g_dlDone = have + t.bytesDone.load();
+            LeaveCriticalSection(&g_dlcs);
+            Sleep(30);
+        }
+        if (aborted) break;
+
+        fs::path tmp = seg_temp(part, i);
+        FILE* in = fx_fopen(tmp, L"rb");
+        if (!in) { aborted = true; break; }
+        size_t got;
+        while ((got = fread(copyBuf.data(), 1, copyBuf.size(), in)) > 0) {
+            if (fwrite(copyBuf.data(), 1, got, out) != got) { aborted = true; break; }
+        }
+        fclose(in);
+        if (aborted) break;
+        fx_remove(tmp);
+    }
+    fclose(out);
+
+    // 取消时 worker 可能还卡在 recv 上（最长 60s 超时），这里只等 3 秒；
+    // 没退出的 worker 会在自己退出时删掉临时文件。
+    WaitForMultipleObjects((DWORD)threads.size(), threads.data(), TRUE, aborted ? 3000 : 15000);
+    for (HANDLE h : threads) CloseHandle(h);
+
+    seg_clean_temps(part, chunks);
+
+    if (t.unsupported.load()) return -1;
+    if (aborted || t.failed.load() || seg_cancelled()) return 0;
+    moved_out = e.size - have;
+    return 1;
+}
+
+// 收尾：校验 + 改名 + 记日志
+static bool finalize_download(const std::string& host, int port, const Entry& e,
+                              const fs::path& part, const fs::path& dest,
+                              bool verify, u64 done, double secs) {
+    if (verify) {
+        std::string local, remote;
+        if (!sha256_file(part, local)) {
+            log_w(L"校验失败：无法读取本地文件：" + u8_to_w(e.rel));
+            return false;
+        }
+        if (!fetch_hash_fresh(host, port, e.rel, remote)) {
+            log_w(L"校验失败：无法获取服务器哈希：" + u8_to_w(e.rel));
+            return false;
+        }
+        if (local != remote) {
+            log_w(L"校验失败！文件可能损坏：" + u8_to_w(e.rel));
+            return false;
+        }
+        log_w(L"校验通过：" + u8_to_w(e.rel));
+    }
+    std::error_code ec;
+    if (!fx_rename(part, dest, ec)) {
+        log_w(L"无法重命名：" + part.wstring());
+        return false;
+    }
+    if (secs < 0.001) secs = 0.001;
+    double bps = (double)done / secs;
+    log_w(L"完成：" + u8_to_w(e.rel) + L"  " + u8_to_w(human_size(done)) + L"  " +
+          u8_to_w(human_size((u64)bps)) + L"/s");
+    return true;
+}
+
 static bool pull_one_gui(Conn& c, const std::string& host, int port,
                          const Entry& e, const fs::path& outdir, bool verify, u64& moved_out) {
     moved_out = 0;
@@ -1350,6 +1738,20 @@ static bool pull_one_gui(Conn& c, const std::string& host, int port,
         }
     }
     if (!partExists) have = 0;
+
+    // 大文件先试分段并行；对方是老版本会自动退回单连接
+    if (e.size - have >= kSegMinSize && g_parallelSegs > 1) {
+        u64 moved = 0;
+        auto ts = GetTickCount64();
+        int sr = run_segmented(host, port, e, part, have, moved);
+        if (sr == 1) {
+            double secs = (GetTickCount64() - ts) / 1000.0;
+            moved_out = moved;
+            return finalize_download(host, port, e, part, dest, verify, have + moved, secs);
+        }
+        if (sr == 0) return false;
+        log_w(L"对方版本不支持分段下载，改用单连接：" + u8_to_w(e.rel));
+    }
 
     auto reconnect = [&]() -> bool {
         c.close();
@@ -1446,31 +1848,10 @@ static bool pull_one_gui(Conn& c, const std::string& host, int port,
             continue;
         }
 
-        if (verify) {
-            int r = verify_file(part);
-            if (r < 0) {
-                log_w(L"校验失败：无法读取本地文件或服务器哈希：" + u8_to_w(e.rel));
-                c.close();
-                return false;
-            }
-            if (r == 0) {
-                log_w(L"校验失败！文件可能损坏：" + u8_to_w(e.rel));
-                c.close();
-                return false;
-            }
-            log_w(L"校验通过：" + u8_to_w(e.rel));
+        {
+            double secs = (GetTickCount64() - t0) / 1000.0;
+            return finalize_download(host, port, e, part, dest, verify, done - have, secs);
         }
-
-        if (!fx_rename(part, dest, ec)) {
-            log_w(L"无法重命名：" + part.wstring());
-            return false;
-        }
-        double secs = (GetTickCount64() - t0) / 1000.0;
-        if (secs < 0.001) secs = 0.001;
-        double bps = (double)(done - have) / secs;
-        log_w(L"完成：" + u8_to_w(e.rel) + L"  " + u8_to_w(human_size(done)) + L"  " +
-              u8_to_w(human_size((u64)bps)) + L"/s");
-        return true;
     }
     return false;
 }
@@ -2407,7 +2788,12 @@ static void StartServer() {
         MessageBoxW(g_hwnd, L"请先添加要分享的文件夹或文件", L"提示", MB_ICONINFORMATION);
         return;
     }
-    RebuildShareIndex();
+    if (ShareScanPending()) {
+        g_scanStartPending = true;
+        g_statusText = L"正在扫描分享内容，完成后自动开始分享…";
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+        return;
+    }
 
     std::vector<ShareFile> idx;
     ShareSnapshot(idx);
@@ -2964,13 +3350,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case IDC_BTN_ADDFOLDER: {
             if (g_serverRunning) break;
             std::string p = PickFolder(hwnd, L"选择要分享的文件夹");
-            if (!p.empty()) AddShareItem(u8_to_w(p), true);
+            if (!p.empty() && AddShareItem(u8_to_w(p), true)) CommitShareChange();
             break;
         }
         case IDC_BTN_ADDFILE: {
             if (g_serverRunning) break;
             auto files = PickFiles(hwnd);
-            for (auto& f : files) AddShareItem(u8_to_w(f), false);
+            bool changed = false;
+            for (auto& f : files) changed = AddShareItem(u8_to_w(f), false) || changed;
+            if (changed) CommitShareChange();
             break;
         }
         case IDC_BTN_REMOVE: {
@@ -2989,15 +3377,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (*it >= 0 && *it < (int)g_share.size())
                     g_share.erase(g_share.begin() + *it);
             }
-            RebuildShareIndex();
-            FillShareList();
+            CommitShareChange();
             break;
         }
         case IDC_BTN_CLEAR:
             if (g_serverRunning) break;
             g_share.clear();
-            RebuildShareIndex();
-            FillShareList();
+            CommitShareChange();
             break;
 
         case IDC_BTN_CONNECT:
@@ -3212,6 +3598,46 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         break;
     }
 
+    case WM_APP_SCAN: {
+        size_t n = g_scanFound.load();
+        u64 b = g_scanFoundBytes.load();
+        g_shareSummary = L"正在扫描… 已找到 " + std::to_wstring(n) + L" 个文件 · " +
+                         u8_to_w(human_size(b));
+        g_statusText = g_shareSummary;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        break;
+    }
+
+    case WM_APP_SCANDONE: {
+        ScanResult* r = (ScanResult*)lParam;
+        bool truncated = false;
+        size_t reparse = 0;
+        if (r) {
+            truncated = r->truncated;
+            reparse = r->reparse;
+            EnterCriticalSection(&g_sharecs);
+            g_shareIndex.swap(*r->index);
+            LeaveCriticalSection(&g_sharecs);
+            delete r->index;
+            delete r;
+        }
+        EnableWindow(hShareBtn, TRUE);
+        FillShareList();
+        if (truncated) {
+            g_shareSummary += L"（已达上限，部分文件未加入）";
+            log_w(L"警告：分享内容超过 400 万个文件，已截断");
+        }
+        if (reparse)
+            log_w(L"已跳过 " + std::to_wstring(reparse) +
+                  L" 个快捷链接/junction（避免目录环）");
+        if (g_scanStartPending) {
+            g_scanStartPending = false;
+            StartServer();
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        break;
+    }
+
     case WM_APP_TRAY:
         if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) ShowMainWindow();
         else if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) TrayMenu();
@@ -3235,6 +3661,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_DESTROY:
         KillTimer(hwnd, TIMER_UI);
         KillTimer(hwnd, TIMER_HOVER);
+        g_scanCancel.store(true);
+        if (g_scanThread) {
+            WaitForSingleObject(g_scanThread, 3000);
+            CloseHandle(g_scanThread);
+            g_scanThread = nullptr;
+        }
         TrayRemove();
         PostQuitMessage(0);
         return 0;
@@ -3452,7 +3884,10 @@ static void ApplyStartupArgs(const std::wstring& cmdline) {
     }
     LocalFree(argv);
     if (!outDir.empty()) SetWindowTextW(hOutEdit, outDir.c_str());
-    if (wantServe) StartServer();
+    if (wantServe) {
+        CommitShareChange();   // 后台扫描，扫完自动开始分享
+        StartServer();         // 若还在扫描：挂起，扫描完成后继续
+    }
     if (wantConnect && !connectAddr.empty()) {
         g_mode = 1;
         ApplyMode();
@@ -3518,6 +3953,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     InitializeCriticalSection(&g_cs);
     InitializeCriticalSection(&g_sharecs);
     InitializeCriticalSection(&g_dlcs);
+    InitializeCriticalSection(&g_scanSchedCs);
+    InitializeCriticalSection(&g_scanSnapCs);
 
     g_brPage  = CreateSolidBrush(ui::Rgb(ui::kBg));
     g_brCard  = CreateSolidBrush(RGB(255, 255, 255));
