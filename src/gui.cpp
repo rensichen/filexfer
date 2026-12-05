@@ -102,6 +102,7 @@ static bool g_trayTipShown = false;
 static bool g_reallyExit = false;
 static UINT g_taskbarCreatedMsg = 0;
 static int  g_lastOk = 0, g_lastFail = 0;
+static std::wstring g_lastError;   // 最近一次失败原因（显示给用户）
 
 // ---- 外观 / 地址 / 收藏 ----
 static std::vector<NetAddr> g_addrs;          // 本机地址（已按类型排序）
@@ -172,10 +173,10 @@ static RECT R(int x, int y, int w, int h) {
 static void BuildLayout() {
     L.header = R(0, 0, 880, 76);
 
-    // 顶部分段控件：外层浅灰胶囊 + 两个内嵌按钮
-    L.segBox = R(508, 18, 260, 40);
-    L.seg1 = R(512, 22, 126, 32);
-    L.seg2 = R(642, 22, 126, 32);
+    // 顶部分段控件：外层浅灰胶囊 + 两个内嵌按钮（内嵌按钮四周留 4px）
+    L.segBox = R(508, 18, 264, 40);
+    L.seg1 = R(512, 22, 124, 32);
+    L.seg2 = R(640, 22, 124, 32);
     L.bgBtn = R(788, 20, 68, 36);
 
     // ---- 发送 ----
@@ -232,6 +233,13 @@ static void log_w(const std::wstring& msg) {
     wchar_t ts[32];
     swprintf(ts, 32, L"[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
     std::wstring line = std::wstring(ts) + msg;
+    if (msg.find(L"失败") != std::wstring::npos ||
+        msg.find(L"无法") != std::wstring::npos ||
+        msg.find(L"中断") != std::wstring::npos) {
+        EnterCriticalSection(&g_dlcs);
+        g_lastError = msg;
+        LeaveCriticalSection(&g_dlcs);
+    }
     EnterCriticalSection(&g_cs);
     g_logq.push_back(line);
     while (g_logq.size() > 2000) g_logq.pop_front();
@@ -2132,9 +2140,11 @@ static void DrawListRow(const NMLVCUSTOMDRAW* cd) {
 
     RECT client;
     GetClientRect(lv, &client);
-    RECT row;
-    ListView_GetItemRect(lv, idx, &row, LVIR_BOUNDS);
-    if (row.bottom <= row.top) return;
+    RECT row = cd->nmcd.rc;          // 本次要绘制的整行矩形
+    if (row.bottom <= row.top) {
+        ListView_GetItemRect(lv, idx, &row, LVIR_BOUNDS);
+        if (row.bottom <= row.top) return;
+    }
 
     bool isFiles = (lv == hFiles);
     bool sel = (ListView_GetItemState(lv, idx, LVIS_SELECTED) & LVIS_SELECTED) != 0;
@@ -2603,6 +2613,32 @@ static bool ParseAddr(const std::wstring& in, std::string& host, int& port) {
     return !host.empty() && port > 0 && port < 65536;
 }
 
+// 从地址框发起连接（「连接」按钮和 --connect 启动参数共用）
+static void StartConnect() {
+    if (g_connectBusy) return;
+    wchar_t buf[512] = {0};
+    GetWindowTextW(hAddrEdit, buf, 512);
+    std::string host; int port = kDefaultPort;
+    if (!ParseAddr(buf, host, port)) {
+        MessageBoxW(g_hwnd, L"地址格式不对，正确写法类似：\n100.64.0.1:7801 或 http://192.168.1.5:7801",
+                    L"提示", MB_ICONWARNING);
+        return;
+    }
+    g_connectBusy = true;
+    EnableWindow(hConnectBtn, FALSE);
+    SetStatus(L"正在连接 " + u8_to_w(host) + L":" + std::to_wstring(port) + L" ...");
+    log_w(L"正在连接 " + u8_to_w(host) + L":" + std::to_wstring(port) + L" ...");
+    ListCtx* ctx = new ListCtx(); ctx->host = host; ctx->port = port;
+    HANDLE h = CreateThread(nullptr, 0, list_thread, ctx, 0, nullptr);
+    if (h) CloseHandle(h);
+    else {
+        delete ctx;
+        g_connectBusy = false;
+        EnableWindow(hConnectBtn, TRUE);
+        SetStatus(L"连接线程创建失败");
+    }
+}
+
 // 远程列表的显示模型：顶部是"文件夹"快捷行（勾一下=整包下载），下面是所有文件行
 struct RemoteRow {
     bool        isFile;
@@ -2732,6 +2768,16 @@ static void StartDownload() {
     GetWindowTextW(hOutEdit, out, MAX_PATH);
     std::wstring outW(out);
     if (outW.empty()) { MessageBoxW(g_hwnd, L"请选择保存目录", L"提示", MB_ICONINFORMATION); return; }
+    if (!fx_mkdirs(fs::path(outW))) {
+        std::wstring msg = L"保存目录不可用或无法创建：\n" + outW +
+                           L"\n\n请点「选择目录」换一个文件夹。";
+        MessageBoxW(g_hwnd, msg.c_str(), L"提示", MB_ICONWARNING);
+        return;
+    }
+    EnterCriticalSection(&g_dlcs);
+    g_lastError.clear();
+    LeaveCriticalSection(&g_dlcs);
+    log_w(L"开始下载 " + std::to_wstring(sel.size()) + L" 个文件，保存到：" + outW);
 
     DlCtx* ctx = new DlCtx();
     ctx->files = sel;
@@ -2992,31 +3038,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             FillShareList();
             break;
 
-        case IDC_BTN_CONNECT: {
-            if (g_connectBusy) break;
-            wchar_t buf[512] = {0};
-            GetWindowTextW(hAddrEdit, buf, 512);
-            std::string host; int port = kDefaultPort;
-            if (!ParseAddr(buf, host, port)) {
-                MessageBoxW(hwnd, L"地址格式不对，正确写法类似：\n100.64.0.1:7801 或 http://192.168.1.5:7801",
-                            L"提示", MB_ICONWARNING);
-                break;
-            }
-            g_connectBusy = true;
-            EnableWindow(hConnectBtn, FALSE);
-            SetStatus(L"正在连接 " + u8_to_w(host) + L":" + std::to_wstring(port) + L" ...");
-            log_w(L"正在连接 " + u8_to_w(host) + L":" + std::to_wstring(port) + L" ...");
-            ListCtx* ctx = new ListCtx(); ctx->host = host; ctx->port = port;
-            HANDLE h = CreateThread(nullptr, 0, list_thread, ctx, 0, nullptr);
-            if (h) CloseHandle(h);
-            else {
-                delete ctx;
-                g_connectBusy = false;
-                EnableWindow(hConnectBtn, TRUE);
-                SetStatus(L"连接线程创建失败");
-            }
+        case IDC_BTN_CONNECT:
+            StartConnect();
             break;
-        }
         case IDC_BTN_ALL: {
             int n = ListView_GetItemCount(hFiles);
             bool allChecked = n > 0;
@@ -3095,11 +3119,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         DrawListEmpty(from, cd->nmcd.hdc, cd->nmcd.rc);
                         return CDRF_SKIPDEFAULT;
                     }
-                    // 先铺一层卡片白，滚动/删除后不残留旧像素
+                    // 只刷“本次需要重绘的区域”。整块刷白会在局部重绘（勾选/选中）时
+                    // 把其它行擦掉，表现为点一下列表其它条目就消失。
+                    RECT upd = cd->nmcd.rc;
                     RECT client;
                     GetClientRect(from, &client);
+                    if (upd.right <= upd.left || upd.bottom <= upd.top) upd = client;
                     Gdiplus::Graphics g(cd->nmcd.hdc);
-                    ui::FillRect(g, client, ui::kCard);
+                    ui::FillRect(g, upd, ui::kCard);
                     return CDRF_NOTIFYITEMDRAW;
                 }
                 if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
@@ -3144,6 +3171,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         acc = g_batchDoneAcc; tot = g_batchTotal;
         LeaveCriticalSection(&g_dlcs);
         bool cancelled = InterlockedCompareExchange(&g_dlCancel, 0, 0) != 0;
+        std::wstring lastErr;
+        EnterCriticalSection(&g_dlcs);
+        lastErr = g_lastError;
+        LeaveCriticalSection(&g_dlcs);
         int pct = 0;
         if (tot) pct = (int)((acc > tot ? tot : acc) * 100 / tot);
         g_progressPct = (failc == 0 && !cancelled) ? 100 : pct;
@@ -3157,6 +3188,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         if (!IsWindowVisible(hwnd)) {
             TrayBalloon(cancelled ? L"filexfer 已取消" : L"filexfer 下载完成", buf);
+        } else if (failc > 0 && !cancelled) {
+            std::wstring msg = L"有 " + std::to_wstring(failc) + L" 个文件下载失败。";
+            if (!lastErr.empty()) msg += L"\n\n最近一次错误：\n" + lastErr;
+            MessageBoxW(hwnd, msg.c_str(), L"下载失败", MB_ICONWARNING | MB_OK);
         }
         break;
     }
@@ -3388,16 +3423,32 @@ static void ApplyStartupArgs(const std::wstring& cmdline) {
     LPWSTR* argv = CommandLineToArgvW(cmdline.c_str(), &argc);
     if (!argv) return;
     bool wantServe = false;
+    bool wantConnect = false;
+    std::wstring connectAddr;
+    std::wstring outDir;
     for (int i = 1; i + 1 < argc; ++i) {
         if (wcscmp(argv[i], L"--serve") == 0) {
             AddShareItem(argv[i + 1], fx_is_dir(fs::path(argv[i + 1])));
             wantServe = true;
         } else if (wcscmp(argv[i], L"--port") == 0) {
             SetWindowTextW(hPortEdit, argv[i + 1]);
+        } else if (wcscmp(argv[i], L"--connect") == 0) {
+            connectAddr = argv[i + 1];
+            wantConnect = true;
+        } else if (wcscmp(argv[i], L"--out") == 0) {
+            outDir = argv[i + 1];
         }
     }
     LocalFree(argv);
+    if (!outDir.empty()) SetWindowTextW(hOutEdit, outDir.c_str());
     if (wantServe) StartServer();
+    if (wantConnect && !connectAddr.empty()) {
+        g_mode = 1;
+        ApplyMode();
+        SetWindowTextW(hAddrEdit, connectAddr.c_str());
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+        StartConnect();
+    }
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
