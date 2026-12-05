@@ -233,9 +233,14 @@ static void log_w(const std::wstring& msg) {
     wchar_t ts[32];
     swprintf(ts, 32, L"[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
     std::wstring line = std::wstring(ts) + msg;
-    if (msg.find(L"失败") != std::wstring::npos ||
-        msg.find(L"无法") != std::wstring::npos ||
-        msg.find(L"中断") != std::wstring::npos) {
+    bool isError = (msg.find(L"失败") != std::wstring::npos ||
+                    msg.find(L"无法") != std::wstring::npos ||
+                    msg.find(L"中断") != std::wstring::npos);
+    if (msg.rfind(L"全部结束", 0) == 0 || msg.rfind(L"下载结束", 0) == 0 ||
+        msg.rfind(L"已取消", 0) == 0) {
+        isError = false;   // 汇总行不能覆盖真正的失败原因
+    }
+    if (isError) {
         EnterCriticalSection(&g_dlcs);
         g_lastError = msg;
         LeaveCriticalSection(&g_dlcs);
@@ -1103,6 +1108,8 @@ static DWORD WINAPI conn_thread(LPVOID p) {
             first.rfind("POST ", 0) == 0 || first.rfind("PUT ", 0) == 0) {
             handle_http(c, first, ctx->peer);
         } else if (first.rfind("HELLO", 0) == 0) {
+            // 私有协议下客户端可能在校验大文件时读盘较久，这里放宽空闲超时
+            set_io_timeout(c.s, 300000);
             handle_protocol(c, ctx->peer);
         } else {
             std::string r = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n"
@@ -1258,6 +1265,24 @@ static bool wait_readable(SOCKET s, int ms) {
     return n > 0;
 }
 
+// 校验用：用独立短连接取远端哈希，避免大文件本地算哈希期间把下载连接放凉/超时
+static bool fetch_hash_fresh(const std::string& host, int port,
+                             const std::string& rel, std::string& hex) {
+    for (int i = 0; i < 2; ++i) {
+        SOCKET s = connect_to(host, port);
+        if (s == INVALID_SOCKET) { Sleep(300); continue; }
+        Conn tmp;
+        tmp.s = s;
+        if (do_handshake(tmp) && fetch_hash(tmp, rel, hex)) {
+            tmp.close();
+            return true;
+        }
+        tmp.close();
+        Sleep(300);
+    }
+    return false;
+}
+
 static bool pull_one_gui(Conn& c, const std::string& host, int port,
                          const Entry& e, const fs::path& outdir, bool verify, u64& moved_out) {
     moved_out = 0;
@@ -1278,7 +1303,7 @@ static bool pull_one_gui(Conn& c, const std::string& host, int port,
     auto verify_file = [&](const fs::path& p) -> int {   // 1=一致 0=不一致 -1=无法校验
         std::string local, remote;
         if (!sha256_file(p, local)) return -1;
-        if (!fetch_hash(c, e.rel, remote)) return -1;
+        if (!fetch_hash_fresh(host, port, e.rel, remote)) return -1;
         return (local == remote) ? 1 : 0;
     };
 
@@ -3189,6 +3214,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (!IsWindowVisible(hwnd)) {
             TrayBalloon(cancelled ? L"filexfer 已取消" : L"filexfer 下载完成", buf);
         } else if (failc > 0 && !cancelled) {
+            // 自动留一份失败记录，方便用户反馈问题
+            {
+                std::wstring cfg = app_config_path();
+                fs::path dir = fs::path(cfg).parent_path();
+                fx_mkdirs(dir);
+                SYSTEMTIME st; GetLocalTime(&st);
+                char ts[64];
+                snprintf(ts, sizeof(ts), "[%04d-%02d-%02d %02d:%02d:%02d] ",
+                         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+                std::string line = std::string(ts) +
+                    "failed=" + std::to_string(failc) +
+                    " last_error=" + w_to_u8(lastErr) + "\r\n";
+                FILE* f = fx_fopen(dir / L"last-error.txt", L"ab");
+                if (f) { fwrite(line.data(), 1, line.size(), f); fclose(f); }
+            }
             std::wstring msg = L"有 " + std::to_wstring(failc) + L" 个文件下载失败。";
             if (!lastErr.empty()) msg += L"\n\n最近一次错误：\n" + lastErr;
             MessageBoxW(hwnd, msg.c_str(), L"下载失败", MB_ICONWARNING | MB_OK);
@@ -3452,8 +3492,10 @@ static void ApplyStartupArgs(const std::wstring& cmdline) {
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
+    // --new-instance：跳过单实例限制（调试 / 需要同时开多个窗口时使用）
+    bool newInstance = (wcsstr(GetCommandLineW(), L"--new-instance") != nullptr);
     // 单实例：已经有窗口就把它叫出来，并把 --serve/--port 参数转发过去
-    HANDLE once = CreateMutexW(nullptr, TRUE, L"filexfer_gui_single_instance");
+    HANDLE once = newInstance ? nullptr : CreateMutexW(nullptr, TRUE, L"filexfer_gui_single_instance");
     if (once && GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND old = FindWindowW(L"filexferGuiWnd", nullptr);
         if (old) {

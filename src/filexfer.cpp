@@ -238,7 +238,7 @@ static int cmd_serve(const std::vector<ShareItem>& items, int port) {
         int sl = sizeof(ss);
         SOCKET cs = accept(ls, (sockaddr*)&ss, &sl);
         if (cs == INVALID_SOCKET) continue;
-        set_io_timeout(cs, 30000);
+        set_io_timeout(cs, 300000);   // 大文件校验时客户端可能读盘较久
 
         char host[NI_MAXHOST] = { 0 };
         getnameinfo((sockaddr*)&ss, sl, host, sizeof(host), nullptr, 0, NI_NUMERICHOST);

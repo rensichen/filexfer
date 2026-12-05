@@ -442,7 +442,7 @@ inline SOCKET connect_to(const std::string& host, int port, int timeout_ms = 800
         }
         u_long bl = 0;
         ioctlsocket(s, FIONBIO, &bl);
-        set_io_timeout(s, 30000);
+        set_io_timeout(s, 120000);
         break;
     }
     freeaddrinfo(res);
