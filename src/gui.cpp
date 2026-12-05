@@ -2105,6 +2105,10 @@ static LRESULT OnHeaderCustomDraw(const NMCUSTOMDRAW* cd) {
 // 不会冒泡到主窗口；所以子类化 ListView，在它收到通知时直接返回绘制结果。
 static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                          UINT_PTR, DWORD_PTR) {
+    // 光标经过列表时强制整表重绘：自绘行在局部重绘/悬停时容易残留空白，
+    // 点击一下才会恢复；整表重绘可以彻底避免这类残影。
+    if (msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE || msg == WM_MOUSEWHEEL)
+        InvalidateRect(hwnd, nullptr, FALSE);
     if (msg == WM_NOTIFY) {
         LPNMHDR hdr = (LPNMHDR)lp;
         if (hdr && hdr->code == NM_CUSTOMDRAW) {
@@ -2749,6 +2753,15 @@ static void FillRemoteList() {
     ListView_SetItemState(hFiles, (UINT)-1, 0, LVIS_SELECTED | LVIS_FOCUSED);
 }
 
+// 低完整性沙箱提示（写普通目录被 Windows 拒绝时给出可执行建议）
+static std::wstring low_il_hint() {
+    if (!process_is_low_integrity()) return L"";
+    return L"\n\n提示：当前程序运行在「低完整性(Low)」沙箱环境中，"
+           L"Windows 不允许它写入普通目录。\n"
+           L"请关闭本窗口，直接在资源管理器里双击 exe 启动"
+           L"（不要通过网页/沙箱/聊天工具打开），或以管理员身份运行。";
+}
+
 static void StartDownload() {
     if (g_remote.empty()) {
         MessageBoxW(g_hwnd, L"请先连接对方", L"提示", MB_ICONINFORMATION);
@@ -2796,6 +2809,7 @@ static void StartDownload() {
     if (!fx_mkdirs(fs::path(outW))) {
         std::wstring msg = L"保存目录不可用或无法创建：\n" + outW +
                            L"\n\n请点「选择目录」换一个文件夹。";
+        msg += low_il_hint();
         MessageBoxW(g_hwnd, msg.c_str(), L"提示", MB_ICONWARNING);
         return;
     }
@@ -2945,6 +2959,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_hwnd = hwnd;
         BuildLayout();
         CreateControls();
+        if (process_is_low_integrity()) {
+            log_w(L"警告：当前程序运行在低完整性(Low)沙箱中，可能无法写入普通保存目录");
+            SetStatus(L"注意：当前为低权限沙箱，可能无法写入普通目录；请直接双击 exe 启动");
+        }
         SetTimer(hwnd, TIMER_UI, 200, nullptr);
         SetTimer(hwnd, TIMER_HOVER, 80, nullptr);
         break;
@@ -3231,6 +3249,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             std::wstring msg = L"有 " + std::to_wstring(failc) + L" 个文件下载失败。";
             if (!lastErr.empty()) msg += L"\n\n最近一次错误：\n" + lastErr;
+            msg += low_il_hint();
             MessageBoxW(hwnd, msg.c_str(), L"下载失败", MB_ICONWARNING | MB_OK);
         }
         break;
@@ -3333,7 +3352,7 @@ static HWND MkList(int id, const RECT& rc) {
                              rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
                              g_hwnd, (HMENU)(INT_PTR)id, g_inst, nullptr);
     SendMessage(h, WM_SETFONT, (WPARAM)g_hUiFontSm, TRUE);
-    ListView_SetExtendedListViewStyle(h, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    ListView_SetExtendedListViewStyle(h, LVS_EX_FULLROWSELECT);
 
     // 用 1px 宽的图像列表把行高撑到 32px（表头由 NM_CUSTOMDRAW 自绘）
     HIMAGELIST il = ImageList_Create(1, S(32), ILC_COLOR32, 1, 1);
@@ -3386,7 +3405,7 @@ static void CreateControls() {
 
     hFiles = MkList(IDC_FILES, L.filesList);
     ListView_SetExtendedListViewStyle(hFiles,
-        LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_CHECKBOXES);
+        LVS_EX_FULLROWSELECT | LVS_EX_CHECKBOXES);
     {
         LVCOLUMNW col; memset(&col, 0, sizeof(col));
         col.mask = LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM;

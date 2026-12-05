@@ -64,7 +64,7 @@ echo [3/3] building GUI  (bin\filexfer-gui.exe) ...
 "%MINGW%\bin\g++.exe" -std=c++17 -O2 -s -finput-charset=UTF-8 -fexec-charset=UTF-8 ^
     -DUNICODE -D_UNICODE -municode -mwindows -Wall -Wextra -static ^
     -o "%BIN%\filexfer-gui.exe" "%SRC%\gui.cpp" "%BIN%\app.res" ^
-    -lws2_32 -liphlpapi -lcomctl32 -lshell32 -lole32 -lgdi32 -lgdiplus ^
+    -ladvapi32 -lws2_32 -liphlpapi -lcomctl32 -lshell32 -lole32 -lgdi32 -lgdiplus ^
     -lcomdlg32 -luser32 -ldwmapi -lmsimg32
 if errorlevel 1 goto gui_failed
 

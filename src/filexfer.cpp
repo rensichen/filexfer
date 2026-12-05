@@ -537,6 +537,9 @@ static int cmd_pull(const std::string& host, int port, const std::string& only_f
 
     if (!fx_mkdirs(outdir)) {
         fprintf(stderr, "错误：无法创建保存目录 %s\n", w_to_u8(outdir.wstring()).c_str());
+        if (process_is_low_integrity())
+            fprintf(stderr, "提示：当前进程运行在低完整性(Low)沙箱中，"
+                            "Windows 不允许它写入普通目录；请直接双击运行或换一个可写目录。\n");
         return 1;
     }
 

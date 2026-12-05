@@ -178,6 +178,31 @@ inline std::wstring win_long_path(const std::wstring& p) {
     return p;
 }
 inline fs::path win_long_fs(const fs::path& p) { return fs::path(win_long_path(p.wstring())); }
+
+// 当前进程是否运行在低完整性(Low IL)沙箱中。
+// 这种进程受 Windows 的“禁止向上写”限制，通常无法写入 Downloads/桌面等普通目录。
+inline bool process_is_low_integrity() {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
+    DWORD need = 0;
+    GetTokenInformation(tok, TokenIntegrityLevel, nullptr, 0, &need);
+    bool low = false;
+    if (need) {
+        std::vector<unsigned char> buf(need);
+        if (GetTokenInformation(tok, TokenIntegrityLevel, buf.data(), need, &need)) {
+            auto* label = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(buf.data());
+            if (label->Label.Sid) {
+                DWORD cnt = *GetSidSubAuthorityCount(label->Label.Sid);
+                if (cnt > 0) {
+                    DWORD* rid = GetSidSubAuthority(label->Label.Sid, cnt - 1);
+                    if (rid && *rid < SECURITY_MANDATORY_MEDIUM_RID) low = true;
+                }
+            }
+        }
+    }
+    CloseHandle(tok);
+    return low;
+}
 inline FILE* fx_fopen(const fs::path& p, const wchar_t* mode) {
     return _wfopen(win_long_path(p.wstring()).c_str(), mode);
 }
