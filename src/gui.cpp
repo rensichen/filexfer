@@ -2105,10 +2105,6 @@ static LRESULT OnHeaderCustomDraw(const NMCUSTOMDRAW* cd) {
 // 不会冒泡到主窗口；所以子类化 ListView，在它收到通知时直接返回绘制结果。
 static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                          UINT_PTR, DWORD_PTR) {
-    // 光标经过列表时强制整表重绘：自绘行在局部重绘/悬停时容易残留空白，
-    // 点击一下才会恢复；整表重绘可以彻底避免这类残影。
-    if (msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE || msg == WM_MOUSEWHEEL)
-        InvalidateRect(hwnd, nullptr, FALSE);
     if (msg == WM_NOTIFY) {
         LPNMHDR hdr = (LPNMHDR)lp;
         if (hdr && hdr->code == NM_CUSTOMDRAW) {
@@ -2161,86 +2157,9 @@ static void DrawListEmpty(HWND lv, HDC hdc, const RECT& rc) {
     DrawTextAt(g, hint, tr, g_fSmall, ui::kFaint, ui::HCenter);
 }
 
-// 列表行：32px 行高、极浅斑马纹、选中淡蓝、无表格线；文件列表自己画复选框
-static void DrawListRow(const NMLVCUSTOMDRAW* cd) {
-    HWND lv = cd->nmcd.hdr.hwndFrom;
-    int idx = (int)cd->nmcd.dwItemSpec;
-    if (idx < 0 || idx >= ListView_GetItemCount(lv)) return;
-
-    RECT client;
-    GetClientRect(lv, &client);
-    RECT row = cd->nmcd.rc;          // 本次要绘制的整行矩形
-    if (row.bottom <= row.top) {
-        ListView_GetItemRect(lv, idx, &row, LVIR_BOUNDS);
-        if (row.bottom <= row.top) return;
-    }
-
-    bool isFiles = (lv == hFiles);
-    bool sel = (ListView_GetItemState(lv, idx, LVIS_SELECTED) & LVIS_SELECTED) != 0;
-
-    Gdiplus::Graphics g(cd->nmcd.hdc);
-    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
-
-    // 整行铺底（含右侧空白），选中行用淡蓝
-    RECT fill = row;
-    fill.left = client.left;
-    fill.right = client.right;
-    Gdiplus::Color bg = sel ? ui::kSelected : ((idx % 2) ? ui::kCard : ui::kZebra);
-    ui::FillRect(g, fill, bg);
-
-    int rowH = row.bottom - row.top;
-    int ncol = Header_GetItemCount(ListView_GetHeader(lv));
-    int x = row.left;
-    for (int c = 0; c < ncol; ++c) {
-        int w = ListView_GetColumnWidth(lv, c);
-        RECT sr;
-        sr.left = x;
-        sr.right = x + w;
-        sr.top = row.top;
-        sr.bottom = row.bottom;
-        x += w;
-
-        int padL = (c == 0) ? (isFiles ? S(28) : S(12)) : S(12);
-        RECT tr = sr;
-        tr.left += padL;
-        tr.right -= S(8);
-        if (tr.right <= tr.left) continue;
-
-        wchar_t text[1024] = {0};
-        ListView_GetItemText(lv, idx, c, text, 1024);
-        if (!text[0]) continue;
-
-        Gdiplus::Font* font = (c == 0) ? g_fBody : g_fSmall;
-        Gdiplus::Color fg = ui::kText;
-        if (lv == hLog) {
-            fg = (c == 0) ? ui::kMuted : ui::kText;
-        } else if (isFiles) {
-            fg = (c == 0) ? ui::kTextSoft : ui::kMuted;
-            if (c == 2) {
-                if (wcscmp(text, L"已完成") == 0) fg = ui::kSuccess;
-                else if (wcscmp(text, L"失败") == 0) fg = ui::kDanger;
-            }
-        } else {
-            fg = (c == 0) ? ui::kText : ui::kMuted;
-        }
-        DrawTextAt(g, text, tr, font, fg);
-    }
-
-    if (isFiles) {
-        int box = S(16);
-        RECT cb;
-        cb.left = row.left + S(4);
-        cb.right = cb.left + box;
-        cb.top = row.top + (rowH - box) / 2;
-        cb.bottom = cb.top + box;
-        bool checked = ListView_GetCheckState(lv, idx) != FALSE;
-        ui::FillRound(g, cb, S(4), checked ? ui::kAccent : ui::kCard);
-        ui::StrokeRound(g, cb, S(4), checked ? ui::kAccent : ui::kBorderStrong, 1.2f);
-        if (checked)
-            DrawGlyphAt(g, ui::Glyph(ui::kGlyphCheck).c_str(), cb, g_fIconSm,
-                        Gdiplus::Color(255, 255, 255, 255));
-    }
+// GDI+ 颜色 -> COLORREF（列表交给系统原生绘制，避免自绘行的悬停残影/闪烁）
+static COLORREF ListClr(Gdiplus::Color c) {
+    return RGB(c.GetR(), c.GetG(), c.GetB());
 }
 
 // ============================================================
@@ -2758,8 +2677,8 @@ static std::wstring low_il_hint() {
     if (!process_is_low_integrity()) return L"";
     return L"\n\n提示：当前程序运行在「低完整性(Low)」沙箱环境中，"
            L"Windows 不允许它写入普通目录。\n"
-           L"请关闭本窗口，直接在资源管理器里双击 exe 启动"
-           L"（不要通过网页/沙箱/聊天工具打开），或以管理员身份运行。";
+           L"请把保存目录改到程序所在目录下的 downloads 文件夹，"
+           L"或关闭沙箱 / 换一台正常 Windows 电脑运行。";
 }
 
 static void StartDownload() {
@@ -3156,25 +3075,46 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (hdr->code == NM_CUSTOMDRAW) {
             HWND from = hdr->hwndFrom;
             if (IsOneOfOurLists(from)) {
-                const NMLVCUSTOMDRAW* cd = (const NMLVCUSTOMDRAW*)lParam;
-                if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) {
+                NMLVCUSTOMDRAW* cd = (NMLVCUSTOMDRAW*)lParam;
+                DWORD stage = cd->nmcd.dwDrawStage;
+                if (stage == CDDS_PREPAINT) {
                     if (ListView_GetItemCount(from) == 0) {
                         DrawListEmpty(from, cd->nmcd.hdc, cd->nmcd.rc);
                         return CDRF_SKIPDEFAULT;
                     }
-                    // 只刷“本次需要重绘的区域”。整块刷白会在局部重绘（勾选/选中）时
-                    // 把其它行擦掉，表现为点一下列表其它条目就消失。
-                    RECT upd = cd->nmcd.rc;
-                    RECT client;
-                    GetClientRect(from, &client);
-                    if (upd.right <= upd.left || upd.bottom <= upd.top) upd = client;
-                    Gdiplus::Graphics g(cd->nmcd.hdc);
-                    ui::FillRect(g, upd, ui::kCard);
                     return CDRF_NOTIFYITEMDRAW;
                 }
-                if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
-                    DrawListRow(cd);
-                    return CDRF_SKIPDEFAULT;
+                if (stage == CDDS_ITEMPREPAINT)
+                    return CDRF_NOTIFYSUBITEMDRAW;
+                if ((stage & (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) ==
+                    (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
+                    // 行/文字交给系统画（勾选框、选中高亮、悬停都不会残影/闪烁），
+                    // 这里只设置每行、每个子项的颜色。
+                    int idx = (int)cd->nmcd.dwItemSpec;
+                    int sub = cd->iSubItem;
+                    bool sel = (ListView_GetItemState(from, idx, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+                    if (sel) {
+                        cd->clrTextBk = ListClr(ui::kSelected);
+                        cd->clrText = RGB(255, 255, 255);
+                        return CDRF_NEWFONT;
+                    }
+                    cd->clrTextBk = (idx % 2) ? ListClr(ui::kCard) : ListClr(ui::kZebra);
+                    Gdiplus::Color fg = ui::kText;
+                    if (from == hLog) {
+                        fg = (sub == 0) ? ui::kMuted : ui::kText;
+                    } else if (from == hFiles) {
+                        fg = (sub == 0) ? ui::kTextSoft : ui::kMuted;
+                        if (sub == 2) {
+                            wchar_t text[128] = {0};
+                            ListView_GetItemText(from, idx, sub, text, 128);
+                            if (wcscmp(text, L"已完成") == 0) fg = ui::kSuccess;
+                            else if (wcscmp(text, L"失败") == 0) fg = ui::kDanger;
+                        }
+                    } else {
+                        fg = (sub == 0) ? ui::kText : ui::kMuted;
+                    }
+                    cd->clrText = ListClr(fg);
+                    return CDRF_NEWFONT;
                 }
                 return CDRF_DODEFAULT;
             }
@@ -3352,7 +3292,9 @@ static HWND MkList(int id, const RECT& rc) {
                              rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
                              g_hwnd, (HMENU)(INT_PTR)id, g_inst, nullptr);
     SendMessage(h, WM_SETFONT, (WPARAM)g_hUiFontSm, TRUE);
-    ListView_SetExtendedListViewStyle(h, LVS_EX_FULLROWSELECT);
+    ListView_SetExtendedListViewStyle(h, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    ListView_SetBkColor(h, ListClr(ui::kCard));
+    ListView_SetTextBkColor(h, ListClr(ui::kCard));
 
     // 用 1px 宽的图像列表把行高撑到 32px（表头由 NM_CUSTOMDRAW 自绘）
     HIMAGELIST il = ImageList_Create(1, S(32), ILC_COLOR32, 1, 1);
@@ -3405,7 +3347,9 @@ static void CreateControls() {
 
     hFiles = MkList(IDC_FILES, L.filesList);
     ListView_SetExtendedListViewStyle(hFiles,
-        LVS_EX_FULLROWSELECT | LVS_EX_CHECKBOXES);
+        LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_CHECKBOXES);
+    ListView_SetBkColor(hFiles, ListClr(ui::kCard));
+    ListView_SetTextBkColor(hFiles, ListClr(ui::kCard));
     {
         LVCOLUMNW col; memset(&col, 0, sizeof(col));
         col.mask = LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM;
@@ -3429,6 +3373,14 @@ static void CreateControls() {
     wchar_t home[MAX_PATH] = {0};
     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_PROFILE, nullptr, 0, home))) {
         std::wstring d = std::wstring(home) + L"\\Downloads\\filexfer";
+        if (process_is_low_integrity()) {
+            // 低权限沙箱里普通目录不可写，默认落到程序目录下的 downloads（沙箱通常可写）
+            wchar_t exe[MAX_PATH] = {0};
+            if (GetModuleFileNameW(nullptr, exe, MAX_PATH) > 0) {
+                fs::path p(exe);
+                d = (p.parent_path() / L"downloads").wstring();
+            }
+        }
         SetWindowTextW(hOutEdit, d.c_str());
     }
 
